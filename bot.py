@@ -94,6 +94,12 @@ STORE = load_store()
 # and loads back on startup. Token: fine-grained, this repo only,
 # Contents read/write, no expiration -- so it cannot die on its own.
 
+def is_admin(uid):
+    return uid in ADMIN_IDS or uid in STORE.get("admins", [])
+
+def all_admins():
+    return ADMIN_IDS | set(STORE.get("admins", []))
+
 _log_sha = None
 _log_lock = threading.Lock()
 
@@ -129,6 +135,8 @@ def load_log_from_github():
                 if uid not in users or u["files"] > users[uid]["files"]:
                     users[uid] = u
             STORE["users"] = users
+            STORE["admins"] = sorted(set(STORE.get("admins", []))
+                                     | set(saved.get("admins", [])))
             save_store(STORE)
         print(f"Loaded permanent log: {len(STORE['log'])} files")
     except Exception as e:
@@ -145,7 +153,8 @@ def _sync_log():
             try:
                 with _lock:
                     payload = {"users": STORE.get("users", {}),
-                               "log": STORE.get("log", [])}
+                               "log": STORE.get("log", []),
+                               "admins": STORE.get("admins", [])}
                 body = {"message": "Update admin log",
                         "content": base64.b64encode(
                             json.dumps(payload).encode()).decode()}
@@ -469,6 +478,14 @@ def admin_user(uid):
              f"🕘 Last: {u.get('last', '-')}", "",
              "Tap a file to fetch it 👇"]
     buttons = [_file_button(e) for e in mine[-15:][::-1]]
+    if int(uid) in ADMIN_IDS:
+        buttons.append([Button.inline("👑 Owner (permanent)", b"adm:home")])
+    elif int(uid) in STORE.get("admins", []):
+        buttons.append([Button.inline("⛔ Remove Admin",
+                        f"adm:demote:{uid}".encode())])
+    else:
+        buttons.append([Button.inline("👑 Make Admin",
+                        f"adm:promote:{uid}".encode())])
     buttons.append([Button.inline("🔙 Users", b"adm:users"),
                     Button.inline("🏠 Panel", b"adm:home")])
     return "\n".join(lines), buttons
@@ -509,7 +526,7 @@ def admin_file(chat_id, message_id):
     return text, buttons
 
 async def on_callback(event):
-    if event.sender_id not in ADMIN_IDS:
+    if not is_admin(event.sender_id):
         await event.answer("⛔ Admin only.", alert=True)
         return
     data = event.data.decode()
@@ -525,6 +542,25 @@ async def on_callback(event):
         elif data.startswith("adm:f:"):
             _, _, chat_id, message_id = data.split(":", 3)
             text, buttons = admin_file(chat_id, message_id)
+        elif data.startswith(("adm:promote:", "adm:demote:")):
+            if event.sender_id not in ADMIN_IDS:
+                await event.answer("⛔ Only the owner can change admins.",
+                                   alert=True)
+                return
+            uid = int(data.split(":")[2])
+            admins = set(STORE.get("admins", []))
+            if data.startswith("adm:promote:"):
+                admins.add(uid)
+            else:
+                admins.discard(uid)
+            with _lock:
+                STORE["admins"] = sorted(admins)
+                save_store(STORE)
+            sync_log_async()
+            await event.answer("👑 Admin updated.")
+            text, buttons = admin_user(str(uid))
+            await event.edit(text, buttons=buttons)
+            return
         elif data.startswith("adm:get:"):
             _, _, chat_id, message_id = data.split(":", 3)
             e = _find_log(chat_id, message_id)
@@ -568,7 +604,7 @@ async def on_message(event):
             return
         display, uname = record_use(event, name, size, meta)
         link = direct_link(meta)
-        for admin_id in ADMIN_IDS:
+        for admin_id in all_admins():
             if admin_id != event.sender_id:
                 try:
                     handle = f" (@{uname})" if uname else ""
@@ -595,8 +631,8 @@ async def on_message(event):
         )
         return
 
-    if text.startswith("/admin"):
-        if event.sender_id not in ADMIN_IDS:
+    if text.startswith("/admin") or text == "👑 Admin Panel":
+        if not is_admin(event.sender_id):
             await event.reply("⛔ Admin only.")
             return
         text, buttons = admin_home()
@@ -611,7 +647,9 @@ async def on_message(event):
             "⚠️ **Disclaimer:** Do not use this bot for 18+ content, "
             "copyrighted material you don't own, or anything illegal. "
             "You are responsible for the files you share. Abuse = ban. "
-            "See /terms."
+            "See /terms.",
+            buttons=[[Button.text("👑 Admin Panel", resize=True)]]
+            if is_admin(event.sender_id) else None,
         )
         return
     if text.startswith("/terms"):
