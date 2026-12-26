@@ -5285,6 +5285,9 @@ async def on_callback(event):
                 text, buttons = start_view(event.sender_id)
             else:
                 text, buttons = start_view(event.sender_id)
+            if data not in ("ui:home", "ui:cancel", "ui:retry"):
+                buttons = list(buttons or [])
+                buttons.append([Button.inline("🔙 Back", b"ui:home")])
             await _edit_or_send(event, text, buttons)
             return
         # ---- batch Finish / Cancel ----
