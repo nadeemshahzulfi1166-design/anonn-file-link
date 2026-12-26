@@ -350,6 +350,7 @@ async def on_message(event):
             await event.reply("PUBLIC_BASE_URL is not set on the server yet.")
             return
         display, uname = record_use(event, name, size)
+        link = direct_link(meta)
         for admin_id in ADMIN_IDS:
             if admin_id != event.sender_id:
                 try:
@@ -358,11 +359,14 @@ async def on_message(event):
                         admin_id,
                         f"📥 **New file**\n👤 {display}{handle} "
                         f"(`{event.sender_id}`)\n📂 {name}\n"
-                        f"📦 {human_size(size)}",
+                        f"📦 {human_size(size)}\n📥 {link}",
+                        buttons=[Button.url("⬇️ Download", link)],
                     )
+                    # Forward the actual file too, so the owner can open
+                    # it in Telegram, not just see its name in the log.
+                    await _client.forward_messages(admin_id, message)
                 except Exception as e:
                     print(f"Admin notify error: {e!r}", file=sys.stderr)
-        link = direct_link(meta)
         safe_name = name.replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
         await event.reply(
             f"⚡ **Your Link Generated!**\n\n"
