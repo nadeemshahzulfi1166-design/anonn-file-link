@@ -220,6 +220,20 @@ def file_key(chat_id, message_id):
     return f"{chat_id}_{message_id}"
 
 
+LANDING = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Anonn File Link — Telegram File to Direct Download Link Bot</title>
+<meta name="description" content="Free Telegram bot that turns any file up to 2 GB into a direct download link and stream link. No expiry, no re-upload, resumable downloads, watch videos online. File to link, direct link generator.">
+<meta name="keywords" content="telegram file to link, file to link bot, direct download link, telegram direct link generator, stream telegram video, file sharing bot">
+<meta property="og:title" content="Anonn File Link — Telegram File to Link Bot">
+<meta property="og:description" content="Send a file, get a direct download + stream link. Up to 2 GB, no expiry.">
+<style>body{font-family:system-ui;background:#0b1020;color:#e8ecff;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:24px}a{background:linear-gradient(90deg,#22d3ee,#a78bfa);color:#0b1020;font-weight:700;padding:14px 28px;border-radius:999px;text-decoration:none;display:inline-block;margin-top:18px}h1{font-size:2.2rem;margin:.2em 0}p{color:#aab3d6;max-width:520px;line-height:1.6}</style>
+</head><body><main><div style="font-size:3rem">🔗⬇️</div>
+<h1>Anonn File Link</h1>
+<p>Telegram file to direct download link bot. Send any file up to 2 GB, get a direct download and stream link instantly. No expiry, no re-upload — streams straight from Telegram.</p>
+<a href="https://t.me/anonn_file_link_bot">Open @anonn_file_link_bot</a>
+</main></body></html>"""
+
 # ---------------------------------------------------------------- HTTP side
 
 class Handler(BaseHTTPRequestHandler):
@@ -228,7 +242,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/", "/health"):
+        if parsed.path == "/":
+            body = LANDING.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/health":
             body = b"Anonn File Link is running."
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
