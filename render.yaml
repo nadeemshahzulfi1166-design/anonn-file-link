@@ -1,13 +1,14 @@
 services:
-  - type: worker
-    name: quil-telegram-bot
+  - type: web
+    name: quil-file-link
     runtime: python
     buildCommand: "true"
     startCommand: python3 bot.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      # Optional: enables Claude chat replies
       - key: ANTHROPIC_API_KEY
         sync: false
-      - key: CLAUDE_MODEL
-        value: claude-sonnet-5-6

@@ -1,25 +1,27 @@
-# Quil — Claude Telegram Bot
+# Quil File Link — Telegram File to Direct Link Bot
 
-A personal-assistant Telegram bot powered by the Claude API. Zero
-third-party dependencies — Python 3.10+ standard library only.
+Send the bot a file on Telegram; it replies with a downloadable direct
+link. The link is served by this same process with an HMAC signature —
+the bot token never appears in it.
 
-Features: per-chat conversation memory, `/start`, `/reset`, `/help`,
-typing indicator, long-reply splitting, optional user allowlist.
+Zero third-party dependencies: Python 3.10+ standard library only.
+Optional Claude chat replies to text messages if an Anthropic key is set.
+
+> Limit: the standard Telegram Bot API only lets bots download files up
+> to **20 MB**. Larger files need a local Bot API server or an MTProto
+> (user-account) client.
 
 ## Setup
 
-1. **Create the bot:** message [@BotFather](https://t.me/BotFather) on
-   Telegram → `/newbot` → copy the token.
-2. **Get a Claude API key:** [console.anthropic.com](https://console.anthropic.com)
-   → API Keys. Note: this is pay-per-token billing, separate from a
-   claude.ai subscription.
-3. **Configure:**
+1. **Create the bot:** [@BotFather](https://t.me/BotFather) → `/newbot`,
+   name it for its function (e.g. *Quil File Link*), copy the token.
+2. **Configure:**
 
    ```bash
-   cp .env.example .env   # then fill in both secrets
+   cp .env.example .env   # fill in token + public URL
    ```
 
-4. **Run:**
+3. **Run:**
 
    ```bash
    export $(grep -v '^#' .env | xargs)
@@ -28,27 +30,26 @@ typing indicator, long-reply splitting, optional user allowlist.
 
 ## Deploy
 
-The bot uses long polling, so it runs anywhere that stays online —
-no public URL or webhook needed.
+Needs a public HTTPS URL for the download links, so deploy as a web
+service (long polling for updates + HTTP server for links, one process).
 
-- **Render:** push this repo, create a *Background Worker* from
-  `render.yaml`, set the two secret env vars in the dashboard.
-- **Railway / Fly.io / a VPS:** use the included `Dockerfile`.
-- **Your phone (Termux):** `pkg install python`, clone, set env vars,
-  run. Works until Android kills it — enable wake lock and exempt
-  Termux from battery optimization.
+- **Render:** push this repo, create the service from `render.yaml`,
+  set `TELEGRAM_BOT_TOKEN` in the dashboard, then set `PUBLIC_BASE_URL`
+  to the service URL Render gives you and redeploy.
+- **Railway / Fly.io / VPS:** use the included `Dockerfile`, expose
+  `PORT`, set the same env vars.
 
 ## Configuration
 
 | Variable | Required | Default |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | yes | — |
-| `ANTHROPIC_API_KEY` | yes | — |
+| `PUBLIC_BASE_URL` | yes | — |
+| `PORT` | no | `8080` |
+| `LINK_SECRET` | no | derived from token |
+| `ANTHROPIC_API_KEY` | no | chat disabled |
 | `CLAUDE_MODEL` | no | `claude-sonnet-5-6` |
-| `MAX_TOKENS` | no | `1024` |
-| `HISTORY_LIMIT` | no | `20` |
 | `ALLOWED_USER_IDS` | no | everyone |
-| `SYSTEM_PROMPT` | no | Quil persona |
 | `DATA_FILE` | no | `data.json` |
 
 Never commit real tokens or keys — `.env` and `data.json` are gitignored.
