@@ -18,7 +18,7 @@ Optional:
     LINK_SECRET          secret for signing links (default: derived)
     ALLOWED_USER_IDS     comma-separated Telegram user IDs; empty = everyone
     DATA_FILE            metadata store path, default: data.json
-    SESSION_FILE         Telethon session path, default: quil.session
+    SESSION_FILE         Telethon session path, default: anonn.session
     GITHUB_TOKEN/GITHUB_REPO   optional: URL messages get uploaded to
                          GitHub Releases instead of proxied
     ANTHROPIC_API_KEY    optional: Claude chat replies to text messages
@@ -46,10 +46,10 @@ API_HASH = os.environ.get("TELEGRAM_API_HASH", "")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
 LINK_SECRET = os.environ.get("LINK_SECRET") or hashlib.sha256(
-    ("quil-file-link:" + BOT_TOKEN).encode()
+    ("anonn-file-link:" + BOT_TOKEN).encode()
 ).hexdigest()
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
-SESSION_FILE = os.environ.get("SESSION_FILE", "quil")
+SESSION_FILE = os.environ.get("SESSION_FILE", "anonn")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "")
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -230,7 +230,7 @@ def github_upload(name, data):
             headers={
                 "Authorization": f"Bearer {GITHUB_TOKEN}",
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "quil-file-link",
+                "User-Agent": "anonn-file-link",
                 "Content-Type": "application/octet-stream" if raw else "application/json",
             },
             method=method,
@@ -399,7 +399,7 @@ async def on_message(event):
         name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(url).path)) or "download.bin"
         await event.reply(f"Downloading {name} and uploading to GitHub ...")
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "quil-file-link"})
+            req = urllib.request.Request(url, headers={"User-Agent": "anonn-file-link"})
             with urllib.request.urlopen(req, timeout=600) as resp:
                 data = resp.read(2 * 1024**3 + 1)
             if len(data) > 2 * 1024**3:

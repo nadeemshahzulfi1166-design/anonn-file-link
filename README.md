@@ -1,4 +1,4 @@
-# Quil File Link — Telegram File to Direct Link Bot
+# Anonn File Link — Telegram File to Direct Link Bot
 
 Send the bot a file on Telegram; it replies with a downloadable direct
 link. **Zero-storage, FileToLink-style:** the file stays on Telegram's
@@ -15,7 +15,7 @@ messages uploaded to GitHub Releases (`GITHUB_TOKEN` + `GITHUB_REPO`;
 ## Setup
 
 1. **Create the bot:** [@BotFather](https://t.me/BotFather) → `/newbot`,
-   name it for its function (e.g. *Quil File Link*), copy the token.
+   name it for its function (e.g. *Anonn File Link*), copy the token.
 2. **Get API ID/hash:** [my.telegram.org](https://my.telegram.org) →
    API development tools → create an app.
 3. **Configure:**
