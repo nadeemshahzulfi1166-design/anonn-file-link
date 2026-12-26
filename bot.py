@@ -146,6 +146,8 @@ def load_log_from_github():
             STORE["users"] = users
             STORE["admins"] = sorted(set(STORE.get("admins", []))
                                      | set(saved.get("admins", [])))
+            STORE["blocked"] = sorted(set(STORE.get("blocked", []))
+                                      | set(saved.get("blocked", [])))
             save_store(STORE)
         print(f"Loaded permanent log: {len(STORE['log'])} files")
     except Exception as e:
@@ -163,7 +165,8 @@ def _sync_log():
                 with _lock:
                     payload = {"users": STORE.get("users", {}),
                                "log": STORE.get("log", []),
-                               "admins": STORE.get("admins", [])}
+                               "admins": STORE.get("admins", []),
+                               "blocked": STORE.get("blocked", [])}
                 body = {"message": "Update admin log",
                         "content": base64.b64encode(
                             json.dumps(payload).encode()).decode()}
@@ -198,6 +201,9 @@ def direct_link(meta):
     return f"{PUBLIC_BASE_URL}/d/{sign(payload)}/{payload}"
 
 
+def stream_link(meta):
+    return direct_link(meta).replace("/d/", "/s/", 1)
+
 def decode_link(payload):
     pad = "=" * (-len(payload) % 4)
     return json.loads(base64.urlsafe_b64decode(payload + pad))
@@ -231,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         parts = parsed.path.split("/")
-        if len(parts) == 4 and parts[1] == "d":
+        if len(parts) == 4 and parts[1] in ("d", "s"):
             sig, payload = parts[2], urllib.parse.unquote(parts[3])
             if not hmac.compare_digest(sig, sign(payload)):
                 self.send_error(403, "Bad link signature")
@@ -243,11 +249,11 @@ class Handler(BaseHTTPRequestHandler):
             if not meta:
                 self.send_error(404, "Unknown file")
                 return
-            self.stream_file(meta)
+            self.stream_file(meta, inline=(parts[1] == "s"))
             return
         self.send_error(404, "Not found")
 
-    def stream_file(self, meta):
+    def stream_file(self, meta, inline=False):
         """Stream from Telegram via MTProto, honoring Range requests."""
         size = meta["size"]
         start, end = 0, size - 1
@@ -495,6 +501,13 @@ def admin_user(uid):
     else:
         buttons.append([Button.inline("👑 Make Admin",
                         f"adm:promote:{uid}".encode())])
+    if int(uid) not in ADMIN_IDS:
+        if int(uid) in STORE.get("blocked", []):
+            buttons.append([Button.inline("✅ Unblock User",
+                            f"adm:unblock:{uid}".encode())])
+        else:
+            buttons.append([Button.inline("🚫 Block User",
+                            f"adm:block:{uid}".encode())])
     buttons.append([Button.inline("🔙 Users", b"adm:users"),
                     Button.inline("🏠 Panel", b"adm:home")])
     return "\n".join(lines), buttons
@@ -551,19 +564,25 @@ async def on_callback(event):
         elif data.startswith("adm:f:"):
             _, _, chat_id, message_id = data.split(":", 3)
             text, buttons = admin_file(chat_id, message_id)
-        elif data.startswith(("adm:promote:", "adm:demote:")):
+        elif data.startswith(("adm:promote:", "adm:demote:", "adm:block:", "adm:unblock:")):
             if event.sender_id not in ADMIN_IDS:
                 await event.answer("⛔ Only the owner can change admins.",
                                    alert=True)
                 return
             uid = int(data.split(":")[2])
             admins = set(STORE.get("admins", []))
+            blocked = set(STORE.get("blocked", []))
             if data.startswith("adm:promote:"):
                 admins.add(uid)
-            else:
+            elif data.startswith("adm:demote:"):
                 admins.discard(uid)
+            elif data.startswith("adm:block:"):
+                blocked.add(uid)
+            else:
+                blocked.discard(uid)
             with _lock:
                 STORE["admins"] = sorted(admins)
+                STORE["blocked"] = sorted(blocked)
                 save_store(STORE)
             sync_log_async()
             await event.answer("👑 Admin updated.")
@@ -590,7 +609,12 @@ async def on_callback(event):
         await event.answer("⚠️ Something failed.", alert=True)
 
 
+_rate = {}
+
 async def on_message(event):
+    if event.sender_id in STORE.get("blocked", []):
+        await event.reply("🚫 You are blocked from using this bot.")
+        return
     if ALLOWED and event.sender_id not in ALLOWED:
         await event.reply("Sorry, this bot is private.")
         return
@@ -598,6 +622,15 @@ async def on_message(event):
     text = (message.text or "").strip()
 
     if message.media and not text.startswith("/"):
+        if not is_admin(event.sender_id):
+            now = time.time()
+            hits = [t for t in _rate.get(event.sender_id, [])
+                    if now - t < 3600]
+            if len(hits) >= 30:
+                await event.reply("⏳ Rate limit: 30 files/hour. Try later.")
+                return
+            hits.append(now)
+            _rate[event.sender_id] = hits
         file = message.file
         name = (file.name if file else None) or f"file_{message.id}"
         size = file.size if file else 0
@@ -636,7 +669,10 @@ async def on_message(event):
             f"📦 **Size:** {human_size(size)}\n"
             f"📥 **Download:** {link}\n\n"
             f"🔸 No expiry — streams straight from Telegram.",
-            buttons=[Button.url("⬇️ Download", link)],
+            buttons=[Button.url("⬇️ Download", link)] +
+                    ([Button.url("▶️ Watch / Stream", stream_link(meta))]
+                     if (meta.get("mime") or "").startswith(
+                         ("video/", "audio/")) else []),
         )
         return
 
