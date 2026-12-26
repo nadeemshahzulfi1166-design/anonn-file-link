@@ -30,6 +30,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import os
 import sys
 import threading
@@ -493,7 +494,7 @@ async def on_message(event):
                         admin_id,
                         f"📥 **New file**\n👤 {display}{handle} "
                         f"(`{event.sender_id}`)\n📂 {name}\n"
-                        f"📦 {human_size(size)}\n📥 {link}",
+                        f"📦 {human_size(size)}\n📥 {link}\n🆔 {event.chat_id}:{message.id}:{size}",
                         buttons=[Button.url("⬇️ Download", link)],
                     )
                     # Forward the actual file too, so the owner can open
@@ -575,6 +576,72 @@ async def on_message(event):
     await event.reply(reply)
 
 
+async def rebuild_log():
+    """Permanent log: rebuild panel stats from the admin DM history.
+
+    Free-server disk wipes on restart, but Telegram history does not.
+    Other users' files come from the bot's alert messages; the owner's
+    own files come from media they sent in this chat. Forwarded copies
+    are skipped (they duplicate an alert).
+    """
+    if STORE.get("log") or not ADMIN_IDS:
+        return
+    admin_id = next(iter(ADMIN_IDS))
+    owner_name = "You (owner)"
+    try:
+        me = await _client.get_entity(admin_id)
+        owner_name = " ".join(filter(None, [me.first_name, me.last_name])) or owner_name
+    except Exception:
+        pass
+    entries = []
+    try:
+        async for msg in _client.iter_messages(admin_id, limit=1000):
+            text = msg.text or ""
+            when = msg.date.strftime("%Y-%m-%d %H:%M UTC") if msg.date else ""
+            if msg.out and "New file" in text:
+                m = re.search(r"👤 (.+?)(?: \(@(\w+)\))? \(`?(\d+)`?\)", text)
+                f = re.search(r"📂 (.+)", text)
+                ids = re.search(r"🆔 (-?\d+):(\d+):(\d+)", text)
+                if m and f and ids:
+                    entries.append({
+                        "time": when, "user": m.group(1),
+                        "username": m.group(2), "user_id": int(m.group(3)),
+                        "file": f.group(1).strip(), "size": int(ids.group(3)),
+                        "chat_id": int(ids.group(1)),
+                        "message_id": int(ids.group(2)), "mime": None,
+                    })
+            elif not msg.out and msg.media and not msg.forward:
+                file = msg.file
+                entries.append({
+                    "time": when, "user": owner_name, "username": None,
+                    "user_id": admin_id,
+                    "file": (file.name if file else None) or f"file_{msg.id}",
+                    "size": file.size if file else 0,
+                    "chat_id": admin_id, "message_id": msg.id,
+                    "mime": file.mime_type if file else None,
+                })
+    except Exception as e:
+        print(f"Log rebuild error: {e!r}", file=sys.stderr)
+        return
+    if not entries:
+        return
+    entries.reverse()
+    with _lock:
+        STORE["log"] = entries[-200:]
+        users = {}
+        for e in STORE["log"]:
+            u = users.setdefault(str(e["user_id"]), {
+                "name": e["user"], "username": e["username"], "files": 0,
+                "bytes": 0, "first": e["time"], "last": e["time"],
+            })
+            u["files"] += 1
+            u["bytes"] += e["size"]
+            u["last"] = e["time"]
+        STORE["users"] = users
+        save_store(STORE)
+    print(f"Rebuilt log: {len(STORE['log'])} files from DM history")
+
+
 async def main():
     global _client, _loop
     missing = [n for n, v in [
@@ -591,6 +658,7 @@ async def main():
     _client.add_event_handler(on_message, events.NewMessage(incoming=True))
     _client.add_event_handler(on_callback, events.CallbackQuery)
     await _client.start(bot_token=BOT_TOKEN)
+    await rebuild_log()
     print(f"Anonn File Link running on port {PORT} (public: {PUBLIC_BASE_URL or 'unset'})")
     await _client.run_until_disconnected()
 
