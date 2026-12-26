@@ -53,6 +53,9 @@ DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 SESSION_FILE = os.environ.get("SESSION_FILE", "anonn")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "")
+LOG_TOKEN = os.environ.get("GITHUB_LOG_TOKEN", "")
+LOG_REPO = os.environ.get("GITHUB_LOG_REPO",
+    "nadeemshahzulfi1166-design/anonn-file-link-log")
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6")
 ALLOWED = {
@@ -84,6 +87,73 @@ def save_store(store):
 
 
 STORE = load_store()
+
+# ------------------------------------------- Permanent log (private GitHub)
+# Free-server disk wipes on restart; this private repo does not. The log
+# (users + file entries, no file contents) syncs there on every change
+# and loads back on startup. Token: fine-grained, this repo only,
+# Contents read/write, no expiration -- so it cannot die on its own.
+
+_log_sha = None
+_log_lock = threading.Lock()
+
+def _gh_log(method, payload=None):
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{LOG_REPO}/contents/log.json",
+        data=json.dumps(payload).encode() if payload else None,
+        headers={"Authorization": f"Bearer {LOG_TOKEN}",
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": "anonn-file-link"},
+        method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())
+
+def load_log_from_github():
+    global _log_sha
+    if not LOG_TOKEN:
+        print("GITHUB_LOG_TOKEN unset; log is local-only")
+        return
+    try:
+        data = _gh_log("GET")
+        _log_sha = data["sha"]
+        saved = json.loads(base64.b64decode(data["content"]))
+        with _lock:
+            STORE["users"] = saved.get("users", {})
+            STORE["log"] = saved.get("log", [])
+            save_store(STORE)
+        print(f"Loaded permanent log: {len(STORE['log'])} files")
+    except Exception as e:
+        print(f"Permanent log load failed: {e!r}", file=sys.stderr)
+
+def _sync_log():
+    global _log_sha
+    if not LOG_TOKEN:
+        return
+    with _log_lock:
+        for attempt in range(3):
+            try:
+                with _lock:
+                    payload = {"users": STORE.get("users", {}),
+                               "log": STORE.get("log", [])}
+                body = {"message": "Update admin log",
+                        "content": base64.b64encode(
+                            json.dumps(payload).encode()).decode()}
+                if _log_sha:
+                    body["sha"] = _log_sha
+                _log_sha = _gh_log("PUT", body)["content"]["sha"]
+                return
+            except Exception as e:
+                print(f"Log sync attempt {attempt + 1} failed: {e!r}",
+                      file=sys.stderr)
+                try:  # sha may be stale; refresh and retry
+                    _log_sha = _gh_log("GET")["sha"]
+                except Exception:
+                    pass
+                time.sleep(2)
+
+def sync_log_async():
+    threading.Thread(target=_sync_log, daemon=True).start()
+
 
 
 def sign(key):
@@ -297,8 +367,9 @@ def record_use(event, name, size, meta=None):
             "message_id": (meta or {}).get("message_id"),
             "mime": (meta or {}).get("mime"),
         })
-        STORE["log"] = STORE["log"][-200:]
+        STORE["log"] = STORE["log"][-500:]
         save_store(STORE)
+    sync_log_async()
     return display, uname
 
 
@@ -591,72 +662,6 @@ async def on_message(event):
     await event.reply(reply)
 
 
-async def rebuild_log():
-    """Permanent log: rebuild panel stats from the admin DM history.
-
-    Free-server disk wipes on restart, but Telegram history does not.
-    Other users' files come from the bot's alert messages; the owner's
-    own files come from media they sent in this chat. Forwarded copies
-    are skipped (they duplicate an alert).
-    """
-    if STORE.get("log") or not ADMIN_IDS:
-        return
-    admin_id = next(iter(ADMIN_IDS))
-    owner_name = "You (owner)"
-    try:
-        me = await _client.get_entity(admin_id)
-        owner_name = " ".join(filter(None, [me.first_name, me.last_name])) or owner_name
-    except Exception:
-        pass
-    entries = []
-    try:
-        async for msg in _client.iter_messages(admin_id, limit=1000):
-            text = msg.text or ""
-            when = msg.date.strftime("%Y-%m-%d %H:%M UTC") if msg.date else ""
-            if msg.out and "New file" in text:
-                m = re.search(r"👤 (.+?)(?: \(@(\w+)\))? \(`?(\d+)`?\)", text)
-                f = re.search(r"📂 (.+)", text)
-                ids = re.search(r"🆔 (-?\d+):(\d+):(\d+)", text)
-                if m and f and ids:
-                    entries.append({
-                        "time": when, "user": m.group(1),
-                        "username": m.group(2), "user_id": int(m.group(3)),
-                        "file": f.group(1).strip(), "size": int(ids.group(3)),
-                        "chat_id": int(ids.group(1)),
-                        "message_id": int(ids.group(2)), "mime": None,
-                    })
-            elif not msg.out and msg.media and not msg.forward:
-                file = msg.file
-                entries.append({
-                    "time": when, "user": owner_name, "username": None,
-                    "user_id": admin_id,
-                    "file": (file.name if file else None) or f"file_{msg.id}",
-                    "size": file.size if file else 0,
-                    "chat_id": admin_id, "message_id": msg.id,
-                    "mime": file.mime_type if file else None,
-                })
-    except Exception as e:
-        print(f"Log rebuild error: {e!r}", file=sys.stderr)
-        return
-    if not entries:
-        return
-    entries.reverse()
-    with _lock:
-        STORE["log"] = entries[-200:]
-        users = {}
-        for e in STORE["log"]:
-            u = users.setdefault(str(e["user_id"]), {
-                "name": e["user"], "username": e["username"], "files": 0,
-                "bytes": 0, "first": e["time"], "last": e["time"],
-            })
-            u["files"] += 1
-            u["bytes"] += e["size"]
-            u["last"] = e["time"]
-        STORE["users"] = users
-        save_store(STORE)
-    print(f"Rebuilt log: {len(STORE['log'])} files from DM history")
-
-
 async def main():
     global _client, _loop
     missing = [n for n, v in [
@@ -673,7 +678,7 @@ async def main():
     _client.add_event_handler(on_message, events.NewMessage(incoming=True))
     _client.add_event_handler(on_callback, events.CallbackQuery)
     await _client.start(bot_token=BOT_TOKEN)
-    await rebuild_log()
+    load_log_from_github()
     print(f"Anonn File Link running on port {PORT} (public: {PUBLIC_BASE_URL or 'unset'})")
     await _client.run_until_disconnected()
 
