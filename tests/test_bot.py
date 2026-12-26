@@ -58,9 +58,10 @@ def test_big_file_gets_signed_link():
     assert "https://example.com/d/" in text
     assert "1.5 GB" in text
     assert "test-token" not in text
-    assert event.buttons and event.buttons[0][0] == "Download"
+    assert event.buttons and "Download" in event.buttons[0][0]
     # Stateless: metadata decodes from the link itself, no store needed.
-    payload = text.rsplit("/", 1)[-1]
+    import re
+    payload = re.search(r"https://example\.com/d/[^/]+/(\S+)", text).group(1)
     meta = bot.decode_link(payload)
     assert meta["chat_id"] == 99 and meta["message_id"] == 7
     assert meta["size"] == FakeFile.size

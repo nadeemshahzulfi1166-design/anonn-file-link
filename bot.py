@@ -290,20 +290,23 @@ async def on_message(event):
             await event.reply("PUBLIC_BASE_URL is not set on the server yet.")
             return
         link = direct_link(meta)
+        safe_name = name.replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
         await event.reply(
-            f"Your Link Generated!\n"
-            f"File name: {name}\n"
-            f"File size: {human_size(size)}\n"
-            f"Download: {link}",
-            buttons=[Button.url("Download", link)],
+            f"⚡ **Your Link Generated!**\n\n"
+            f"📂 **File:** {safe_name}\n"
+            f"📦 **Size:** {human_size(size)}\n"
+            f"📥 **Download:** {link}\n\n"
+            f"🔸 No expiry — streams straight from Telegram.",
+            buttons=[Button.url("⬇️ Download", link)],
         )
         return
 
     if text.startswith(("/start", "/help")):
         await event.reply(
-            "Send me any file (up to 2 GB) and I'll reply with a "
-            "downloadable direct link. Files stay on Telegram; the link "
-            "streams from there."
+            "🔗 **Quil File Link**\n\n"
+            "Send me any file (up to 2 GB) and I'll turn it into a "
+            "direct download link. ⚡\n"
+            "No re-upload, no expiry — it streams straight from Telegram."
         )
         return
     if text.startswith("/reset"):
