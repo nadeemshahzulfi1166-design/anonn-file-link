@@ -20,8 +20,14 @@ Optional:
     ALLOWED_USER_IDS     comma-separated Telegram user IDs; empty = everyone
     DATA_FILE            store path, default: data.json
 
-Note: the standard Telegram Bot API can only download files up to 20 MB.
-Larger files need a local Bot API server or MTProto client.
+Big files: send the bot a direct download URL instead of a Telegram
+file. It downloads the file server-side and uploads it as a GitHub
+Release asset (up to 2 GB per file), then replies with the GitHub
+direct link. Needs GITHUB_TOKEN + GITHUB_REPO. WARNING: assets in a
+public repo are public to anyone with the link.
+
+Note: the standard Telegram Bot API can only download files up to 20 MB,
+so big files must arrive by URL, not as Telegram attachments.
 """
 
 import hashlib
@@ -49,6 +55,9 @@ ALLOWED = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
 MAX_BOT_API_BYTES = 20 * 1024 * 1024
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "")  # owner/repo
+MAX_GITHUB_BYTES = int(os.environ.get("MAX_GITHUB_BYTES", str(2 * 1024**3)))
 
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 _lock = threading.Lock()
@@ -133,6 +142,70 @@ def send_text(chat_id, text):
         tg("sendMessage", {"chat_id": chat_id, "text": text[i : i + 4000]})
 
 
+def github_api(method, path, payload=None, raw=None, content_type=None):
+    url = path if path.startswith("http") else f"https://api.github.com{path}"
+    data = raw if raw is not None else (json.dumps(payload).encode() if payload is not None else None)
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "quil-file-link",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    elif data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        body = resp.read()
+        return json.loads(body) if body else {}
+
+
+def upload_to_github(name, data):
+    """Create a release and upload data as an asset; return direct link."""
+    tag = "files-" + time.strftime("%Y%m%d-%H%M%S")
+    release = github_api(
+        "POST",
+        f"/repos/{GITHUB_REPO}/releases",
+        {"tag_name": tag, "name": f"Files {tag}", "body": "Uploaded by Quil File Link."},
+    )
+    upload_url = release["upload_url"].split("{")[0]
+    asset = github_api(
+        "POST",
+        f"{upload_url}?name={urllib.parse.quote(name)}",
+        raw=data,
+        content_type="application/octet-stream",
+    )
+    return asset["browser_download_url"]
+
+
+def handle_url(chat_id, url):
+    if not (GITHUB_TOKEN and GITHUB_REPO):
+        send_text(chat_id, "GitHub big-file mode is not configured yet "
+                           "(GITHUB_TOKEN / GITHUB_REPO).")
+        return
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        send_text(chat_id, "Only http/https direct links work.")
+        return
+    name = os.path.basename(urllib.parse.unquote(parsed.path)) or "download.bin"
+    send_text(chat_id, f"Downloading {name} ...")
+    req = urllib.request.Request(url, headers={"User-Agent": "quil-file-link"})
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        length = int(resp.headers.get("Content-Length") or 0)
+        if length > MAX_GITHUB_BYTES:
+            send_text(chat_id, f"Too big: {length / 1073741824:.2f} GB "
+                               "(GitHub release assets cap at 2 GB).")
+            return
+        data = resp.read(MAX_GITHUB_BYTES + 1)
+    if len(data) > MAX_GITHUB_BYTES:
+        send_text(chat_id, "Too big for a GitHub release asset (2 GB cap).")
+        return
+    send_text(chat_id, f"Uploading {len(data) / 1048576:.1f} MB to GitHub ...")
+    link = upload_to_github(name, data)
+    send_text(chat_id, f"Direct download link for {name}:\n{link}")
+
+
 def handle(message, store):
     chat_id = str(message["chat"]["id"])
     user_id = message.get("from", {}).get("id")
@@ -147,9 +220,10 @@ def handle(message, store):
         if size > MAX_BOT_API_BYTES:
             send_text(
                 chat_id,
-                f"That file is {size / 1048576:.1f} MB. The Telegram Bot API "
-                "only lets bots download up to 20 MB, so I can't make a link "
-                "for this one yet.",
+                f"That file is {size / 1048576:.1f} MB. Telegram only lets "
+                "bots download attachments up to 20 MB. For big files, send "
+                "me the direct download URL instead and I'll put it on "
+                "GitHub (up to 2 GB).",
             )
             return
         with _lock:
@@ -164,8 +238,9 @@ def handle(message, store):
     if text.startswith("/start") or text.startswith("/help"):
         send_text(
             chat_id,
-            "Send me any file (up to 20 MB) and I'll reply with a "
-            "downloadable direct link.",
+            "Send me a file (up to 20 MB) for a direct link, or send a "
+            "direct download URL and I'll upload it to GitHub for a "
+            "big-file link (up to 2 GB).",
         )
         return
     if text.startswith("/reset"):
@@ -176,8 +251,16 @@ def handle(message, store):
         return
     if not text:
         return
+    if text.startswith(("http://", "https://")):
+        try:
+            handle_url(chat_id, text.split()[0])
+        except Exception as e:
+            print(f"URL handle error: {e!r}", file=sys.stderr)
+            send_text(chat_id, "That download/upload failed. Check the link "
+                               "is a direct file link and try again.")
+        return
     if not ANTHROPIC_KEY:
-        send_text(chat_id, "Send me a file and I'll turn it into a direct link.")
+        send_text(chat_id, "Send me a file, or a direct download URL for a big file.")
         return
 
     with _lock:

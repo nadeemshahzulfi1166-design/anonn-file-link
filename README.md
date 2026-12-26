@@ -7,9 +7,13 @@ the bot token never appears in it.
 Zero third-party dependencies: Python 3.10+ standard library only.
 Optional Claude chat replies to text messages if an Anthropic key is set.
 
-> Limit: the standard Telegram Bot API only lets bots download files up
-> to **20 MB**. Larger files need a local Bot API server or an MTProto
-> (user-account) client.
+> Limit: the standard Telegram Bot API only lets bots download Telegram
+> attachments up to **20 MB**. For big files, send the bot a direct
+> download URL instead: it downloads server-side and uploads to a
+> **GitHub Release** (up to 2 GB per file), then replies with the
+> GitHub direct link. Needs `GITHUB_TOKEN` (fine-grained PAT with
+> Contents write on the repo) + `GITHUB_REPO=owner/repo`.
+> ⚠️ Assets in a public repo are public to anyone with the link.
 
 ## Setup
 
@@ -47,6 +51,8 @@ service (long polling for updates + HTTP server for links, one process).
 | `PUBLIC_BASE_URL` | yes | — |
 | `PORT` | no | `8080` |
 | `LINK_SECRET` | no | derived from token |
+| `GITHUB_TOKEN` | for big files | — |
+| `GITHUB_REPO` | for big files | — |
 | `ANTHROPIC_API_KEY` | no | chat disabled |
 | `CLAUDE_MODEL` | no | `claude-sonnet-5-6` |
 | `ALLOWED_USER_IDS` | no | everyone |

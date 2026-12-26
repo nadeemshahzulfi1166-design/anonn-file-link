@@ -12,3 +12,7 @@ services:
       # Optional: enables Claude chat replies
       - key: ANTHROPIC_API_KEY
         sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        sync: false

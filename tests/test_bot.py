@@ -53,6 +53,23 @@ def test_start_and_text_without_claude():
     assert "Send me a file" in sent[-1][1]["text"]
 
 
+def test_url_goes_to_github():
+    store = {"files": {}, "chats": {}}
+    bot.GITHUB_TOKEN = "gh-test"
+    bot.GITHUB_REPO = "owner/repo"
+    bot.upload_to_github = lambda name, data: f"https://github.com/owner/repo/releases/download/x/{name}"
+
+    class Resp:
+        headers = {"Content-Length": "4"}
+        def read(self, n=-1): return b"data"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    bot.urllib.request.urlopen = lambda req, timeout=0: Resp()
+    bot.handle(msg(text="https://example.com/rom.zip"), store)
+    assert "github.com/owner/repo/releases" in sent[-1][1]["text"]
+
+
 if __name__ == "__main__":
     test_file_becomes_signed_link()
     test_oversize_rejected()
