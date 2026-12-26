@@ -1374,7 +1374,7 @@ assert "src_share_result" in bot.share_bot_url()
 assert "src_share_batch" in bot.share_bot_url("src_share_batch")
 _reset()
 _t, _b = bot.start_view(424242)
-assert "Send any file now" in _t and "force-subscribe" in _t
+assert "Send any file" in _t and "force-subscribe" in _t
 assert "Send a file" in _b[0][0][0] and len(_b[0]) == 1  # 1-tap first row
 # archive cross-promo visible collapsed; non-archive has none
 _arc = str(bot.file_reply_buttons(
@@ -1422,17 +1422,72 @@ def _back_count(buttons):
     return sum(1 for row in (buttons or []) for b in row
                if b[1] == b"ui:home")
 
-# Every non-home screen carries exactly one Back; start carries none.
+# Every non-home screen carries exactly one Back, own last row,
+# max 2 buttons/row; start carries none.
 _reset()
 assert _back_count(bot.start_view(42)[1]) == 0
 assert "ZIP? Preview inside" in bot.start_view(42)[0]
-for _view in (bot.help_view(), bot.status_view(42),
-              bot.mylinks_view(42), bot.support_prompt_view()):
+# Start panel: Help and All Anonn Bots are DISTINCT buttons/screens,
+# and the free-bot tile is NOT on start.
+_start_btns = [b for row in bot.start_view(42)[1] for b in row]
+assert ("❓ Help", b"ui:help") in _start_btns
+assert ("🧭 All Anonn Bots", b"ui:family") in _start_btns
+assert not any(b[1] == b"ui:request_bot" for b in _start_btns)
+# No 🏆 Top button on start/home; /top command stays (hidden).
+assert not any(b[1] == b"ui:top" for b in _start_btns)
+assert "top" in {c for c, _ in bot.BOT_COMMANDS}
+# Style: shared SEP, title/SEP/body, balanced pairs, one primary.
+assert bot.SEP == "━" * 15
+_start_rows = bot.start_view(42)[1]
+assert len(_start_rows[0]) == 1  # full-width primary
+assert any(b[1] == b"ui:lang" for r in _start_rows for b in r)
+assert [len(r) for r in _start_rows[:4]] == [1, 2, 2, 2]
+assert "\n\n" not in bot.start_view(42)[0]
+assert bot.start_view(42)[0].splitlines()[1] == bot.SEP
+assert all(len(r) <= 2 for r in bot.start_view(42)[1])
+for _view in (bot.help_view(), bot.family_view(), bot.status_view(42),
+              bot.mylinks_view(42), bot.support_prompt_view(),
+              bot.top_view(42), bot.lang_picker_view(42),
+              bot.bot_request_prompt_view(42),
+              bot.bot_request_limit_view(42)):
     assert bot.SEP in _view[0]
     assert _back_count(_view[1]) == 1, _view
+    assert len(_view[1][-1]) == 1 \
+        and _view[1][-1][0][1] == b"ui:home", _view  # Back last, alone
+    assert all(len(r) <= 2 for r in _view[1]), _view
 assert _back_count(bot.error_view("x")[1]) == 1
 for _topic in bot.HELP_TOPICS:
-    assert _back_count(bot.help_topic_view(_topic)[1]) == 1, _topic
+    _tv = bot.help_topic_view(_topic)
+    assert _back_count(_tv[1]) == 1, _topic
+    assert _tv[1][-1][0][1] == b"ui:home" and len(_tv[1][-1]) == 1
+    assert all(len(r) <= 2 for r in _tv[1]), _topic
+# with_back globally dedupes: doubled/mixed Backs collapse to one
+# own last row, idempotently (view + handler can never double it).
+_doubled = [[("x", b"ui:x"), ("🔙 Back", b"ui:home")],
+            [("🔙 Back", b"ui:home")],
+            [("tile", b"ui:request_bot")],
+            [("🔙 Back", b"ui:home")]]
+_once = bot.with_back(_doubled, 42)
+assert _back_count(_once) == 1 and _once[-1][0][1] == b"ui:home"
+assert [b[0] for r in _once for b in r] == ["x", "tile", "🔙 Back"]
+assert bot.with_back(_once, 42) == _once
+# Help = topics only: no catalog bots, no free-bot tile.
+_help_btns = [b for row in bot.help_view()[1] for b in row]
+assert not any(b[1] == b"ui:request_bot" for b in _help_btns)
+assert not any(isinstance(b[1], str) and "t.me/anonn_" in b[1]
+               for b in _help_btns)
+# Family = own catalog screen: every BOTS entry, URL button,
+# live/soon status in text, tile above the single Back.
+_ft, _fb = bot.family_view()
+for _entry in bot.BOTS:
+    assert _entry["name"] in _ft and _entry["tagline"] in _ft
+    assert any(_entry["username"] in b[1]
+               and "src_filelink_family" in b[1]
+               for row in _fb for b in row), _entry
+assert "🟢 live" in _ft and "🕐 soon" in _ft
+assert _fb[-2] == [("💡 Didn't find what you want? Request it free",
+                    b"ui:request_bot")]
+assert _back_count(_fb) == 1
 # ZIP help topic: steps + catalog cross-promo to Unzip.
 _zt, _zb = bot.help_topic_view("zip")
 assert "Preview inside ZIP" in _zt and "anonn_unzip_bot" in _zt
@@ -1450,10 +1505,23 @@ assert _back_count(_b) == 1
 assert any("rom.zip" in b[0] for row in _b for b in row)
 # Callback screens: Back exactly once (never doubled by the handler);
 # ui:home lands on start with no Back and clears pending prompts.
-for _data in (b"ui:status", b"ui:mylinks", b"ui:help",
-              b"ui:help:zip", b"ui:sendfile", b"ui:support"):
+for _data in (b"ui:status", b"ui:mylinks", b"ui:help", b"ui:family",
+              b"ui:help:zip", b"ui:sendfile", b"ui:support",
+              b"ui:top", b"ui:lang", b"ui:request_bot"):
     _cb = _CB2(_data); asyncio.run(bot.on_callback(_cb))
     assert _back_count(_cb.buttons) == 1, _data
+    assert _cb.buttons[-1][0][1] == b"ui:home", _data
+    assert all(len(r) <= 2 for r in _cb.buttons), _data
+# ui:family renders the catalog, NOT help topics.
+_cb = _CB2(b"ui:family"); asyncio.run(bot.on_callback(_cb))
+assert "All Anonn Bots" in _cb.edited
+assert "Anonn Unzip" in _cb.edited and "Pick a task" not in _cb.edited
+assert any(b[1] == b"ui:request_bot"
+           for row in _cb.buttons for b in row)
+# Home-bound callbacks gain no Back (lang pick, unknown ui:*).
+for _data in (b"ui:lang:en", b"ui:bogus", b"ui:cancel", b"ui:retry"):
+    _cb = _CB2(_data); asyncio.run(bot.on_callback(_cb))
+    assert _back_count(_cb.buttons) == 0, _data
 bot._support_awaiting[42] = 9999999999
 _cb = _CB2(b"ui:home"); asyncio.run(bot.on_callback(_cb))
 assert "Anonn File Link" in _cb.edited
@@ -2688,6 +2756,7 @@ assert sum(1 for row in _cb.buttons for b in row
            if b[1].startswith(b"ui:lang:")) == 11
 assert _back_count(_cb.buttons) == 1
 _cb = _CB2(b"ui:lang:fr"); asyncio.run(bot.on_callback(_cb))
+assert _back_count(_cb.buttons) == 0  # start panel, no stray Back
 assert bot.lang_of(42) == "fr"
 assert bot.STORE["users"]["42"]["lang"] == "fr"
 assert "Envoyez" in _cb.edited
@@ -2958,13 +3027,17 @@ finally:
 print("i18n auto-default tests passed")
 
 
-# --- 💡 Request a Free Bot: bottom button, prompt, save, notify, 1/day ---
+# --- 💡 free-bot tile: ONLY on All Anonn Bots, prompt/save/notify ---
 _reset()
-for _view in (bot.start_view(42), bot.help_view(42)):
-    assert len(_view[1][-1]) == 1  # big full-width bottom row
-    assert _view[1][-1][0] == ("💡 Request a Free Bot",
-                               b"ui:request_bot")
-assert _back_count(bot.help_view(42)[1]) == 1  # Back preserved
+# Renamed tile, full-width, only on the family screen (not start/help).
+assert bot.family_view(42)[1][-2] == [
+    ("💡 Didn't find what you want? Request it free",
+     b"ui:request_bot")]
+for _view in (bot.start_view(42), bot.help_view(42),
+              bot.status_view(42), bot.support_prompt_view(42)):
+    assert not any(b[1] == b"ui:request_bot"
+                   for row in _view[1] for b in row), _view
+assert _back_count(bot.family_view(42)[1]) == 1  # Back preserved
 # prompt wording + Back/Cancel, localized in every language
 for _code, _flag, _name in bot.LANGS:
     for _key in ("request_bot", "request_bot_prompt",
@@ -2976,7 +3049,10 @@ assert "no guarantee of course" in bot.tr("en", "request_bot_prompt")
 assert bot.tr("en", "request_bot_done") == \
     "I'll try to make it in time, but no guarantee — it's free 💡"
 bot.set_lang(42, "es")
-assert bot.start_view(42)[1][-1][0][0] == "💡 Pedir un bot gratis"
+assert bot.family_view(42)[1][-2][0][0] == \
+    "💡 ¿No encontraste lo que buscas? Pídelo gratis"
+assert not any(b[1] == b"ui:request_bot"
+               for row in bot.start_view(42)[1] for b in row)
 assert "No seas tímido" in bot.bot_request_prompt_view(42)[0]
 _reset()
 _cb = _CB2(b"ui:request_bot"); asyncio.run(bot.on_callback(_cb))

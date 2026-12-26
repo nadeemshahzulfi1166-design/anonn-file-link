@@ -249,21 +249,39 @@ def back_button(uid=None):
     return Button.inline(label, b"ui:home")
 
 def request_bot_button(uid=None):
-    """Big full-width bottom row: 💡 Request a Free Bot."""
+    """Big full-width row (All Anonn Bots screen only):
+    💡 Didn't find what you want? Request it free."""
     label = tu(uid, "request_bot") if uid is not None \
-        else "💡 Request a Free Bot"
+        else "💡 Didn't find what you want? Request it free"
     return [Button.inline(label, b"ui:request_bot")]
 
+def _button_data(b):
+    return b[1] if isinstance(b, (list, tuple)) and len(b) > 1 \
+        else getattr(b, "data", None)
+
+def _is_back(b):
+    return _button_data(b) in (b"ui:home", "ui:home")
+
 def with_back(buttons, uid=None):
-    """Append the standard Back row unless one is already present,
-    so no screen can trap the user and Back never doubles up."""
-    rows = [list(row) for row in (buttons or [])]
-    for row in rows:
-        for b in row:
-            data = b[1] if isinstance(b, (list, tuple)) and len(b) > 1 \
-                else getattr(b, "data", None)
-            if data == b"ui:home":
-                return rows
+    """Exactly ONE Back, always its own last row.
+
+    Global dedupe: every existing Back (ui:home) is stripped from
+    wherever a view put it — own row or crammed beside another
+    button — then one standard Back row is appended. Idempotent,
+    so a view that already carries Back plus the callback handler
+    re-applying with_back can never double it up, and nothing
+    (e.g. a promo tile) can end up below Back."""
+    rows = []
+    for row in (buttons or []):
+        # Tolerate a flat single button instead of a row of them.
+        if isinstance(row, (list, tuple)) and row \
+                and isinstance(row[0], str):
+            row = [row]
+        elif not isinstance(row, (list, tuple)):
+            row = [row]
+        kept = [b for b in row if not _is_back(b)]
+        if kept:
+            rows.append(kept)
     rows.append([back_button(uid)])
     return rows
 
@@ -2352,8 +2370,8 @@ def file_reply_buttons(meta, expanded=False):
     if cid is not None and mid is not None and not expanded:
         secondary.append(Button.inline(
             "➕ More options", f"opt:more:{cid}:{mid}".encode()))
-    if secondary:
-        rows.append(secondary)
+    for i in range(0, len(secondary), 2):  # never cram 3 in a row
+        rows.append(secondary[i:i + 2])
     if expanded:
         if cid is not None and mid is not None:
             rows.append([
@@ -3602,9 +3620,8 @@ def zip_preview_view(meta, entries, page=0, query="", truncated=False):
         "unzip", "src_filelink_zip_preview",
         label="Extract all with Unzip")])
     buttons.append([Button.url("⬇️ Download whole ZIP",
-                               direct_link(meta)),
-                    back_button()])
-    return "\n".join(lines), buttons
+                               direct_link(meta))])
+    return "\n".join(lines), with_back(buttons)
 
 def zip_entry_view(meta, entry, index, page=0):
     cid, mid = meta.get("chat_id"), meta.get("message_id")
@@ -3635,9 +3652,8 @@ def zip_entry_view(meta, entry, index, page=0):
             "unzip", "src_filelink_zip_entry",
             label="Extract with Unzip")])
     buttons.append([Button.inline(
-        "🔙 Contents", f"zip:p:{cid}:{mid}:{page}".encode()),
-        back_button()])
-    return "\n".join(lines), buttons
+        "📦 Contents", f"zip:p:{cid}:{mid}:{page}".encode())])
+    return "\n".join(lines), with_back(buttons)
 
 def _client_ip(handler):
     if TRUST_PROXY_HEADERS:
@@ -4540,13 +4556,13 @@ LANG_CODES = frozenset(code for code, _flag, _name in LANGS)
 # to English via tr() until translated.
 STRINGS = {
  "en": {
-  "request_bot": "💡 Request a Free Bot",
+  "request_bot": "💡 Didn't find what you want? Request it free",
   "request_bot_prompt": "💡 Got a bot idea? Don't be shy — ask! It's free. I'll try to make it in time, but no guarantee of course.\n✍️ Describe your bot idea in one message",
   "request_bot_done": "I'll try to make it in time, but no guarantee — it's free 💡",
   "request_bot_limit": "💡 You already requested a bot today.\n⏳ One request per day — try again tomorrow.",
   "request_bot_cancelled": "💡 Bot request cancelled.",
   "language": "Language", "choose_language": "Choose your language",
-  "welcome": "👇 **Send any file now** (≤2 GB)\n⬇️ Direct download + stream link\n▶️ Videos get a watch page\n📦 ZIP? Preview inside & link single files",
+  "welcome": "👇 **Send any file** (≤2 GB)\n⬇️ Download + stream link\n▶️ Videos get a watch page\n📦 ZIP? Preview inside, link single files",
   "welcome_back": "👋 Welcome back!\n🔗 {links} links · ⬇️ {downloads} downloads",
   "send_file_link": "📤 Send a file — get link", "send_file": "📤 Send a file",
   "my_links": "🔗 My Links", "help": "❓ Help", "status": "📊 Status",
@@ -4554,7 +4570,8 @@ STRINGS = {
   "all_bots": "🧭 All Anonn Bots", "top": "🏆 Top", "share": "📤 Share",
   "help_title": "❓ **Help — what do you want to do?**",
   "pick_task": "👇 Pick a task", "family": "🧭 Anonn family 👇",
-  "all_help_topics": "🔙 All help topics",
+  "family_intro": "Every Anonn bot, one tap away 👇", "live": "🟢 live", "soon": "🕐 soon",
+  "all_help_topics": "❓ All help topics",
   "open_support": "💬 Open support", "online": "🟢 Online",
   "uptime": "⏱ Uptime: {time}", "no_links": "📭 No links yet",
   "no_links_hint": "👇 Send me a file — your first\n     link will appear here!",
@@ -4581,7 +4598,7 @@ STRINGS = {
   "topic_ai": "🤖 AI summarize & ask", "topic_support": "💬 Support",
   "topic_terms": "📜 Terms"},
  "es": {
-  "request_bot": "💡 Pedir un bot gratis",
+  "request_bot": "💡 ¿No encontraste lo que buscas? Pídelo gratis",
   "request_bot_prompt": "💡 ¿Tienes una idea de bot? ¡No seas tímido, pide! Es gratis. Intentaré hacerlo a tiempo, pero sin garantía, por supuesto.\n✍️ Describe tu idea de bot en un mensaje",
   "request_bot_done": "Intentaré hacerlo a tiempo, pero sin garantía — es gratis 💡",
   "request_bot_limit": "💡 Ya pediste un bot hoy.\n⏳ Un pedido por día — inténtalo mañana.",
@@ -4596,7 +4613,8 @@ STRINGS = {
   "top": "🏆 Top", "share": "📤 Compartir",
   "help_title": "❓ **Ayuda — ¿qué quieres hacer?**",
   "pick_task": "👇 Elige una tarea", "family": "🧭 Familia Anonn 👇",
-  "all_help_topics": "🔙 Todos los temas de ayuda",
+  "family_intro": "Todos los bots Anonn, a un toque 👇", "live": "🟢 activo", "soon": "🕐 pronto",
+  "all_help_topics": "❓ Todos los temas de ayuda",
   "open_support": "💬 Abrir soporte", "online": "🟢 En línea",
   "uptime": "⏱ Tiempo activo: {time}",
   "no_links": "📭 Aún no hay enlaces",
@@ -4627,7 +4645,7 @@ STRINGS = {
   "topic_ai": "🤖 IA: resumir y preguntar",
   "topic_support": "💬 Soporte", "topic_terms": "📜 Términos"},
  "hi": {
-  "request_bot": "💡 मुफ़्त बॉट माँगें",
+  "request_bot": "💡 जो चाहिए था नहीं मिला? मुफ़्त में माँगें",
   "request_bot_prompt": "💡 बॉट का कोई आइडिया है? शर्माएँ नहीं — माँगें! यह मुफ़्त है। मैं समय पर बनाने की कोशिश करूँगा, लेकिन ज़ाहिर है कोई गारंटी नहीं।\n✍️ अपने बॉट का आइडिया एक संदेश में बताएँ",
   "request_bot_done": "मैं समय पर बनाने की कोशिश करूँगा, लेकिन कोई गारंटी नहीं — यह मुफ़्त है 💡",
   "request_bot_limit": "💡 आप आज पहले ही एक बॉट माँग चुके हैं।\n⏳ दिन में एक अनुरोध — कल फिर कोशिश करें।",
@@ -4642,7 +4660,8 @@ STRINGS = {
   "top": "🏆 टॉप", "share": "📤 साझा करें",
   "help_title": "❓ **मदद — आप क्या करना चाहते हैं?**",
   "pick_task": "👇 एक काम चुनें", "family": "🧭 Anonn परिवार 👇",
-  "all_help_topics": "🔙 मदद के सभी विषय",
+  "family_intro": "सभी Anonn बॉट, एक टैप दूर 👇", "live": "🟢 लाइव", "soon": "🕐 जल्द",
+  "all_help_topics": "❓ मदद के सभी विषय",
   "open_support": "💬 सहायता खोलें", "online": "🟢 ऑनलाइन",
   "uptime": "⏱ अपटाइम: {time}", "no_links": "📭 अभी कोई लिंक नहीं",
   "no_links_hint": "👇 मुझे एक फ़ाइल भेजें — आपका पहला\n     लिंक यहाँ दिखेगा!",
@@ -4669,7 +4688,7 @@ STRINGS = {
   "topic_ai": "🤖 AI सारांश और सवाल", "topic_support": "💬 सहायता",
   "topic_terms": "📜 शर्तें"},
  "ar": {
-  "request_bot": "💡 اطلب بوتًا مجانيًا",
+  "request_bot": "💡 لم تجد ما تريده؟ اطلبه مجانًا",
   "request_bot_prompt": "💡 لديك فكرة بوت؟ لا تخجل — اطلب! إنه مجاني. سأحاول صنعه في الوقت، لكن بلا ضمان بالطبع.\n✍️ صِف فكرة البوت في رسالة واحدة",
   "request_bot_done": "سأحاول صنعه في الوقت، لكن بلا ضمان — إنه مجاني 💡",
   "request_bot_limit": "💡 لقد طلبت بوتًا اليوم بالفعل.\n⏳ طلب واحد في اليوم — حاول غدًا.",
@@ -4684,7 +4703,8 @@ STRINGS = {
   "top": "🏆 الأعلى", "share": "📤 مشاركة",
   "help_title": "❓ **مساعدة — ماذا تريد أن تفعل؟**",
   "pick_task": "👇 اختر مهمة", "family": "🧭 عائلة Anonn 👇",
-  "all_help_topics": "🔙 كل مواضيع المساعدة",
+  "family_intro": "كل بوتات Anonn على بُعد نقرة 👇", "live": "🟢 متاح", "soon": "🕐 قريبًا",
+  "all_help_topics": "❓ كل مواضيع المساعدة",
   "open_support": "💬 فتح الدعم", "online": "🟢 متصل",
   "uptime": "⏱ مدة التشغيل: {time}", "no_links": "📭 لا روابط بعد",
   "no_links_hint": "👇 أرسل لي ملفًا — سيظهر أول\n     رابط لك هنا!",
@@ -4712,7 +4732,7 @@ STRINGS = {
   "topic_ai": "🤖 الذكاء الاصطناعي: تلخيص وسؤال",
   "topic_support": "💬 الدعم", "topic_terms": "📜 الشروط"},
  "ru": {
-  "request_bot": "💡 Запросить бесплатного бота",
+  "request_bot": "💡 Не нашли нужное? Запросите бесплатно",
   "request_bot_prompt": "💡 Есть идея бота? Не стесняйтесь — просите! Это бесплатно. Постараюсь сделать вовремя, но, конечно, без гарантии.\n✍️ Опишите идею бота одним сообщением",
   "request_bot_done": "Постараюсь сделать вовремя, но без гарантии — это бесплатно 💡",
   "request_bot_limit": "💡 Вы уже запрашивали бота сегодня.\n⏳ Один запрос в день — попробуйте завтра.",
@@ -4727,7 +4747,8 @@ STRINGS = {
   "top": "🏆 Топ", "share": "📤 Поделиться",
   "help_title": "❓ **Помощь — что вы хотите сделать?**",
   "pick_task": "👇 Выберите задачу", "family": "🧭 Семья Anonn 👇",
-  "all_help_topics": "🔙 Все темы помощи",
+  "family_intro": "Все боты Anonn — в одно касание 👇", "live": "🟢 работает", "soon": "🕐 скоро",
+  "all_help_topics": "❓ Все темы помощи",
   "open_support": "💬 Открыть поддержку", "online": "🟢 Онлайн",
   "uptime": "⏱ Время работы: {time}", "no_links": "📭 Ссылок пока нет",
   "no_links_hint": "👇 Отправьте мне файл — первая\n     ссылка появится здесь!",
@@ -4757,7 +4778,7 @@ STRINGS = {
   "topic_ai": "🤖 ИИ: кратко и спросить",
   "topic_support": "💬 Поддержка", "topic_terms": "📜 Условия"},
  "pt": {
-  "request_bot": "💡 Pedir um bot grátis",
+  "request_bot": "💡 Não achou o que queria? Peça grátis",
   "request_bot_prompt": "💡 Tem uma ideia de bot? Não seja tímido — peça! É grátis. Vou tentar fazer a tempo, mas sem garantia, claro.\n✍️ Descreva sua ideia de bot em uma mensagem",
   "request_bot_done": "Vou tentar fazer a tempo, mas sem garantia — é grátis 💡",
   "request_bot_limit": "💡 Você já pediu um bot hoje.\n⏳ Um pedido por dia — tente amanhã.",
@@ -4772,7 +4793,8 @@ STRINGS = {
   "top": "🏆 Top", "share": "📤 Compartilhar",
   "help_title": "❓ **Ajuda — o que você quer fazer?**",
   "pick_task": "👇 Escolha uma tarefa", "family": "🧭 Família Anonn 👇",
-  "all_help_topics": "🔙 Todos os tópicos de ajuda",
+  "family_intro": "Todos os bots Anonn, a um toque 👇", "live": "🟢 ativo", "soon": "🕐 em breve",
+  "all_help_topics": "❓ Todos os tópicos de ajuda",
   "open_support": "💬 Abrir suporte", "online": "🟢 Online",
   "uptime": "⏱ Tempo ativo: {time}", "no_links": "📭 Nenhum link ainda",
   "no_links_hint": "👇 Envie-me um arquivo — seu primeiro\n     link aparecerá aqui!",
@@ -4801,7 +4823,7 @@ STRINGS = {
   "topic_ai": "🤖 IA: resumir e perguntar",
   "topic_support": "💬 Suporte", "topic_terms": "📜 Termos"},
  "fr": {
-  "request_bot": "💡 Demander un bot gratuit",
+  "request_bot": "💡 Introuvable ? Demandez-le gratuitement",
   "request_bot_prompt": "💡 Une idée de bot ? Ne soyez pas timide — demandez ! C'est gratuit. J'essaierai de le faire à temps, mais sans garantie, bien sûr.\n✍️ Décrivez votre idée de bot en un message",
   "request_bot_done": "J'essaierai de le faire à temps, mais sans garantie — c'est gratuit 💡",
   "request_bot_limit": "💡 Vous avez déjà demandé un bot aujourd'hui.\n⏳ Une demande par jour — réessayez demain.",
@@ -4817,7 +4839,8 @@ STRINGS = {
   "help_title": "❓ **Aide — que voulez-vous faire ?**",
   "pick_task": "👇 Choisissez une tâche",
   "family": "🧭 Famille Anonn 👇",
-  "all_help_topics": "🔙 Tous les sujets d'aide",
+  "family_intro": "Tous les bots Anonn, à un toucher 👇", "live": "🟢 en ligne", "soon": "🕐 bientôt",
+  "all_help_topics": "❓ Tous les sujets d'aide",
   "open_support": "💬 Ouvrir le support", "online": "🟢 En ligne",
   "uptime": "⏱ Temps de fonctionnement : {time}",
   "no_links": "📭 Aucun lien pour l'instant",
@@ -4847,7 +4870,7 @@ STRINGS = {
   "topic_ai": "🤖 IA : résumer et demander",
   "topic_support": "💬 Support", "topic_terms": "📜 Conditions"},
  "de": {
-  "request_bot": "💡 Kostenlosen Bot anfragen",
+  "request_bot": "💡 Nicht gefunden? Kostenlos anfragen",
   "request_bot_prompt": "💡 Hast du eine Bot-Idee? Sei nicht schüchtern — frag einfach! Es ist kostenlos. Ich versuche, ihn rechtzeitig zu machen, aber natürlich ohne Garantie.\n✍️ Beschreibe deine Bot-Idee in einer Nachricht",
   "request_bot_done": "Ich versuche, ihn rechtzeitig zu machen, aber ohne Garantie — er ist kostenlos 💡",
   "request_bot_limit": "💡 Du hast heute schon einen Bot angefragt.\n⏳ Eine Anfrage pro Tag — versuch es morgen wieder.",
@@ -4862,7 +4885,8 @@ STRINGS = {
   "top": "🏆 Top", "share": "📤 Teilen",
   "help_title": "❓ **Hilfe — was möchtest du tun?**",
   "pick_task": "👇 Wähle eine Aufgabe", "family": "🧭 Anonn-Familie 👇",
-  "all_help_topics": "🔙 Alle Hilfethemen",
+  "family_intro": "Alle Anonn-Bots, einen Tipp entfernt 👇", "live": "🟢 aktiv", "soon": "🕐 bald",
+  "all_help_topics": "❓ Alle Hilfethemen",
   "open_support": "💬 Support öffnen", "online": "🟢 Online",
   "uptime": "⏱ Laufzeit: {time}", "no_links": "📭 Noch keine Links",
   "no_links_hint": "👇 Sende mir eine Datei — dein erster\n     Link erscheint hier!",
@@ -4890,7 +4914,7 @@ STRINGS = {
   "topic_ai": "🤖 KI: zusammenfassen & fragen",
   "topic_support": "💬 Support", "topic_terms": "📜 Bedingungen"},
  "tr": {
-  "request_bot": "💡 Ücretsiz Bot İste",
+  "request_bot": "💡 Aradığını bulamadın mı? Ücretsiz iste",
   "request_bot_prompt": "💡 Bir bot fikrin mi var? Çekinme — iste! Ücretsiz. Zamanında yapmaya çalışacağım, ama elbette garanti yok.\n✍️ Bot fikrini tek mesajda anlat",
   "request_bot_done": "Zamanında yapmaya çalışacağım, ama garanti yok — ücretsiz 💡",
   "request_bot_limit": "💡 Bugün zaten bir bot istedin.\n⏳ Günde bir istek — yarın tekrar dene.",
@@ -4905,7 +4929,8 @@ STRINGS = {
   "top": "🏆 En İyi", "share": "📤 Paylaş",
   "help_title": "❓ **Yardım — ne yapmak istersin?**",
   "pick_task": "👇 Bir görev seç", "family": "🧭 Anonn ailesi 👇",
-  "all_help_topics": "🔙 Tüm yardım konuları",
+  "family_intro": "Tüm Anonn botları tek dokunuşla 👇", "live": "🟢 aktif", "soon": "🕐 yakında",
+  "all_help_topics": "❓ Tüm yardım konuları",
   "open_support": "💬 Desteği aç", "online": "🟢 Çevrimiçi",
   "uptime": "⏱ Çalışma süresi: {time}",
   "no_links": "📭 Henüz bağlantı yok",
@@ -4935,7 +4960,7 @@ STRINGS = {
   "topic_ai": "🤖 Yapay zekâ: özetle ve sor",
   "topic_support": "💬 Destek", "topic_terms": "📜 Şartlar"},
  "id": {
-  "request_bot": "💡 Minta Bot Gratis",
+  "request_bot": "💡 Tidak menemukan yang dicari? Minta gratis",
   "request_bot_prompt": "💡 Punya ide bot? Jangan malu — minta saja! Gratis. Saya akan coba membuatnya tepat waktu, tapi tentu tanpa jaminan.\n✍️ Jelaskan ide botmu dalam satu pesan",
   "request_bot_done": "Saya akan coba membuatnya tepat waktu, tapi tanpa jaminan — ini gratis 💡",
   "request_bot_limit": "💡 Kamu sudah meminta bot hari ini.\n⏳ Satu permintaan per hari — coba lagi besok.",
@@ -4950,7 +4975,8 @@ STRINGS = {
   "top": "🏆 Teratas", "share": "📤 Bagikan",
   "help_title": "❓ **Bantuan — mau melakukan apa?**",
   "pick_task": "👇 Pilih tugas", "family": "🧭 Keluarga Anonn 👇",
-  "all_help_topics": "🔙 Semua topik bantuan",
+  "family_intro": "Semua bot Anonn, sekali ketuk 👇", "live": "🟢 aktif", "soon": "🕐 segera",
+  "all_help_topics": "❓ Semua topik bantuan",
   "open_support": "💬 Buka dukungan", "online": "🟢 Online",
   "uptime": "⏱ Waktu aktif: {time}", "no_links": "📭 Belum ada link",
   "no_links_hint": "👇 Kirim file ke saya — link\n     pertamamu akan muncul di sini!",
@@ -4979,7 +5005,7 @@ STRINGS = {
   "topic_ai": "🤖 AI: ringkas & tanya",
   "topic_support": "💬 Dukungan", "topic_terms": "📜 Ketentuan"},
  "ur": {
-  "request_bot": "💡 مفت بوٹ کی درخواست کریں",
+  "request_bot": "💡 جو چاہیے تھا نہیں ملا؟ مفت میں مانگیں",
   "request_bot_prompt": "💡 بوٹ کا کوئی آئیڈیا ہے؟ شرمائیں نہیں — مانگیں! یہ مفت ہے۔ میں وقت پر بنانے کی کوشش کروں گا، لیکن ظاہر ہے کوئی ضمانت نہیں۔\n✍️ اپنے بوٹ کا آئیڈیا ایک پیغام میں بتائیں",
   "request_bot_done": "میں وقت پر بنانے کی کوشش کروں گا، لیکن کوئی ضمانت نہیں — یہ مفت ہے 💡",
   "request_bot_limit": "💡 آپ آج پہلے ہی ایک بوٹ کی درخواست کر چکے ہیں۔\n⏳ دن میں ایک درخواست — کل دوبارہ کوشش کریں۔",
@@ -4994,7 +5020,8 @@ STRINGS = {
   "top": "🏆 ٹاپ", "share": "📤 شیئر کریں",
   "help_title": "❓ **مدد — آپ کیا کرنا چاہتے ہیں؟**",
   "pick_task": "👇 کوئی کام چنیں", "family": "🧭 Anonn خاندان 👇",
-  "all_help_topics": "🔙 مدد کے تمام موضوعات",
+  "family_intro": "تمام Anonn بوٹس، ایک ٹیپ کی دوری پر 👇", "live": "🟢 لائیو", "soon": "🕐 جلد",
+  "all_help_topics": "❓ مدد کے تمام موضوعات",
   "open_support": "💬 سپورٹ کھولیں", "online": "🟢 آن لائن",
   "uptime": "⏱ اپ ٹائم: {time}", "no_links": "📭 ابھی کوئی لنک نہیں",
   "no_links_hint": "👇 مجھے ایک فائل بھیجیں — آپ کا پہلا\n     لنک یہاں آئے گا!",
@@ -5188,7 +5215,9 @@ def top_view(uid):
     if not c: lines.append("No links yet — be first! 📤")
     for i,(k,v) in enumerate(c.most_common(10),1):
         lines.append(f"{i}. .{k} {'█'*min(10,v)} {v}")
-    return "\n".join(lines),[[Button.url(tu(uid,"share"),share_bot_url("src_share_top")),back_button(uid)]]
+    return "\n".join(lines), with_back(
+        [[Button.url(tu(uid, "share"),
+                     share_bot_url("src_share_top"))]], uid)
 def onboarding_view(uid,step=1):
     step=min(max(step,1),3)
     title=tu(uid,f"ob{step}_title"); body=tu(uid,f"ob{step}")
@@ -5201,26 +5230,31 @@ def onboarding_view(uid,step=1):
 
 def start_view(user_id):
     """Short, button-first. Returning users get their own numbers."""
+    # Clean grid: max 2 buttons per row, full-width only for the
+    # primary action and the family catalog. Help (ui:help) and
+    # All Anonn Bots (ui:family) are distinct screens. The free-bot
+    # request tile lives ONLY on the family screen, not here.
     buttons = [
         [Button.inline(tu(user_id, "send_file_link"), b"ui:sendfile")],
         [Button.inline(tu(user_id, "my_links"), b"ui:mylinks"),
          Button.inline(tu(user_id, "help"), b"ui:help")],
         [Button.inline(tu(user_id, "status"), b"ui:status"),
          Button.inline(tu(user_id, "support"), b"ui:support")],
-        [Button.inline(tu(user_id, "top"), b"ui:top"),
-         language_button(user_id),
-         Button.url(tu(user_id, "share"),
-                    share_bot_url("src_share_start"))],
-        [Button.inline(tu(user_id, "all_bots"), b"ui:help")],
+        # No 🏆 Top on start/home — /top stays a hidden command
+        # (handler + ui:top callback unchanged). Balanced pairs;
+        # full-width rows are the primary action + catalog only.
+        [Button.url(tu(user_id, "share"),
+                    share_bot_url("src_share_start")),
+         language_button(user_id)],
+        [Button.inline(tu(user_id, "all_bots"), b"ui:family")],
     ]
     extras = []
     if ai_enabled():
         extras.append(Button.inline("🤖 Ask AI", b"ui:ai"))
     if is_admin(user_id):
         extras.append(Button.inline("👑 Admin Panel", b"adm:home"))
-    if extras:
-        buttons.append(extras)
-    buttons.append(request_bot_button(user_id))
+    for i in range(0, len(extras), 2):
+        buttons.append(extras[i:i + 2])
     lang = lang_of(user_id)
     if lang == "ur":
         text=("🔗 **Anonn File Link ⚡**\n"+SEP+"\n"+tu(user_id,"welcome"))
@@ -5240,21 +5274,18 @@ def start_view(user_id):
                 f"🔗 {st['links']} links · "
                 f"⬇️ {st['downloads']} downloads\n"
                 f"{SEP}\n"
-                "👇 Send any file (≤2 GB)\n"
-                "⬇️ Instant download + stream link\n"
-                "📦 ZIP? Tap **Preview inside ZIP** —\n"
-                "     link single files, no extracting")
+                "👇 **Send any file** (≤2 GB)\n"
+                "⬇️ Download + stream link\n"
+                "📦 ZIP? Preview inside, link single files")
     else:
         text = ("🔗 **Anonn File Link ⚡**\n"
                 f"{SEP}\n"
-                "👇 **Send any file now** (≤2 GB)\n"
-                "⬇️ Direct download + stream link\n"
+                "👇 **Send any file** (≤2 GB)\n"
+                "⬇️ Download + stream link\n"
                 "▶️ Videos get a watch page\n"
                 f"{SEP}\n"
-                "🚫 No force-subscribe\n"
-                "⚡ No expiry by default\n"
-                "📦 ZIP? Preview inside &\n"
-                "     link single files")
+                "🚫 No force-subscribe · no expiry\n"
+                "📦 ZIP? Preview inside, link single files")
     return text, buttons
 
 HELP_TOPICS = {
@@ -5326,9 +5357,9 @@ def terms_text():
                if ai_enabled() else ""))
 
 def help_view(uid=None):
-    """Task index: one button per task, 2 per row, Back at the end.
-    Live sibling bots from the catalog auto-appear as cross-promo
-    rows (none until one flips to "live" in BOTS)."""
+    """Help ONLY: task index, one button per task, 2 per row.
+    The bot catalog lives on its own family screen (ui:family);
+    no cross-promo and no free-bot tile here."""
     keys = [k for k in HELP_TOPICS if k != "ai" or ai_enabled()]
     buttons = [[Button.inline(tu(uid, f"topic_{k}"),
                               f"ui:help:{k}".encode())
@@ -5336,14 +5367,39 @@ def help_view(uid=None):
     text = (tu(uid, "help_title") + "\n"
             f"{SEP}\n"
             + tu(uid, "pick_task"))
-    promo = cross_promo_buttons("src_filelink_help")
-    if promo:
-        text += f"\n{SEP}\n" + tu(uid, "family")
-        buttons.extend(promo)
-    buttons.append([Button.inline(tu(uid, "send_file"), b"ui:sendfile"),
-                    back_button(uid)])
+    buttons.append([Button.inline(tu(uid, "send_file"), b"ui:sendfile")])
+    return text, with_back(buttons, uid)
+
+def family_view(uid=None):
+    """🧭 All Anonn Bots: its OWN catalog screen (ui:family),
+    separate from Help. Every BOTS entry with tagline, live/soon
+    status and a URL button (2 per row); the free-bot request
+    tile sits here — and only here — above the single Back."""
+    lines = [f"**{tu(uid, 'all_bots')}**", SEP,
+             tu(uid, "family_intro"), SEP]
+    buttons, row = [], []
+    for entry in BOTS:
+        status = tu(uid, "live" if entry.get("status") == "live"
+                    else "soon")
+        lines.append(f"{entry.get('emoji', '🤖')} "
+                     f"**{entry.get('name', '')}** — {status}")
+        if entry.get("tagline"):
+            lines.append(f"     {entry['tagline']}")
+        short = str(entry.get("name", "")).removeprefix("Anonn ")
+        label = f"{entry.get('emoji', '🤖')} {short}"
+        if entry.get("id") == SELF_BOT_ID:
+            label += " ✅"
+        elif entry.get("status") == "soon":
+            label += f" · {tu(uid, 'soon').split(' ', 1)[-1]}"
+        row.append(Button.url(
+            label, bot_url(entry, "src_filelink_family")))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
     buttons.append(request_bot_button(uid))
-    return text, buttons
+    return "\n".join(lines), with_back(buttons, uid)
 
 def help_topic_view(topic, uid=None):
     _en_title, body = HELP_TOPICS.get(topic, HELP_TOPICS["getlink"])
@@ -5467,9 +5523,8 @@ def mylinks_view(user_id):
         if row:
             buttons.append(row)
     buttons.append([Button.inline(tu(user_id, "send_file"),
-                                  b"ui:sendfile"),
-                    back_button(user_id)])
-    return "\n".join(lines), buttons
+                                  b"ui:sendfile")])
+    return "\n".join(lines), with_back(buttons, user_id)
 
 def _entry_day(e):
     return pkt_day(e.get("ts") or e.get("time"))
@@ -5578,9 +5633,9 @@ def admin_home():
          Button.inline("🕘 Recent Files", b"adm:recent:0")],
         [Button.inline("📣 Broadcast", b"adm:broadcast"),
          Button.inline("🔍 Search", b"adm:search")],
-        [Button.inline("🔄 Refresh", b"adm:home"), back_button()],
+        [Button.inline("🔄 Refresh", b"adm:home")],
     ]
-    return text, buttons
+    return text, with_back(buttons)
 
 def admin_users(page=0, per_page=8):
     users = STORE.get("users", {})
@@ -5779,9 +5834,8 @@ def batch_summary(items):
             Button.url("🎵 .m3u for VLC/MX", playlist_m3u_link(items))])
     buttons.append([Button.url("📤 Share Bot",
                                 share_bot_url("src_share_batch"))])
-    buttons.append([Button.inline("🔗 My Links", b"ui:mylinks"),
-                    back_button()])
-    return "\n".join(lines)[:4000], buttons
+    buttons.append([Button.inline("🔗 My Links", b"ui:mylinks")])
+    return "\n".join(lines)[:4000], with_back(buttons)
 
 def batch_screen(items, explicit=True):
     """Live collecting screen: count, total size, truncated list."""
@@ -6113,8 +6167,8 @@ def bot_request_prompt_view(uid=None):
     return (f"**{tu(uid, 'request_bot')}**\n"
             f"{SEP}\n"
             + tu(uid, "request_bot_prompt"),
-            [[Button.inline(tu(uid, "cancel"), b"ui:cancel"),
-              back_button(uid)]])
+            with_back([[Button.inline(tu(uid, "cancel"),
+                                      b"ui:cancel")]], uid))
 
 def bot_request_limit_view(uid=None):
     return (f"**{tu(uid, 'request_bot')}**\n"
@@ -6255,7 +6309,10 @@ async def on_callback(event):
             await _edit_or_send(event,text,buttons); return
         if data.startswith("ui:"):
             await event.answer()
-            if data == "ui:help":
+            if data == "ui:family":
+                # 🧭 All Anonn Bots: own catalog screen, NOT Help.
+                text, buttons = family_view(event.sender_id)
+            elif data == "ui:help":
                 text, buttons = help_view(event.sender_id)
             elif data.startswith("ui:help:"):
                 text, buttons = help_topic_view(
@@ -6326,9 +6383,17 @@ async def on_callback(event):
                 text, buttons = start_view(event.sender_id)
             else:
                 text, buttons = start_view(event.sender_id)
-            if data not in ("ui:home", "ui:cancel", "ui:retry"):
-                # Every non-home screen gets exactly one Back row
-                # (views that already carry one are not doubled).
+            _known_screen = data in (
+                "ui:family", "ui:help", "ui:mylinks", "ui:status",
+                "ui:top", "ui:lang", "ui:sendfile", "ui:ai",
+                "ui:support", "ui:request_bot") \
+                or data.startswith("ui:help:")
+            _home_screen = not _known_screen \
+                or data.startswith("ui:lang:")
+            if not _home_screen:
+                # Every non-home screen gets exactly one Back row;
+                # with_back strips any Back the view already had,
+                # so handler + view can never double it.
                 buttons = with_back(buttons, event.sender_id)
             await _edit_or_send(event, text, buttons)
             return
@@ -7487,6 +7552,10 @@ async def on_message(event):
         return
     if cmd == "/help":
         view, buttons = help_view(event.sender_id)
+        await event.reply(view, buttons=buttons)
+        return
+    if cmd in ("/bots", "/family"):
+        view, buttons = family_view(event.sender_id)
         await event.reply(view, buttons=buttons)
         return
     if cmd == "/terms":
