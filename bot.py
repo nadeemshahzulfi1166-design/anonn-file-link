@@ -40,6 +40,11 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telethon import Button, TelegramClient, events
+try:
+    from telethon.errors import FloodWaitError
+except Exception:  # local test stub
+    class FloodWaitError(Exception):
+        seconds = 0
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 API_ID = os.environ.get("TELEGRAM_API_ID", "")
@@ -726,7 +731,13 @@ async def main():
     _client = TelegramClient(SESSION_FILE, int(API_ID), API_HASH)
     _client.add_event_handler(on_message, events.NewMessage(incoming=True))
     _client.add_event_handler(on_callback, events.CallbackQuery)
-    await _client.start(bot_token=BOT_TOKEN)
+    while True:  # FloodWait: sleep it out, never crash-loop
+        try:
+            await _client.start(bot_token=BOT_TOKEN)
+            break
+        except FloodWaitError as e:
+            print(f"FloodWait {e.seconds}s; sleeping")
+            await asyncio.sleep(e.seconds + 5)
     load_log_from_github()
     print(f"Anonn File Link running on port {PORT} (public: {PUBLIC_BASE_URL or 'unset'})")
     await _client.run_until_disconnected()
