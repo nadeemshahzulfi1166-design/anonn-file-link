@@ -62,8 +62,8 @@ DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 SESSION_FILE = os.environ.get("SESSION_FILE", "anonn")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "")
-LOG_TOKEN = os.environ.get("GITHUB_LOG_TOKEN", "")
-LOG_REPO = os.environ.get("GITHUB_LOG_REPO",
+LOG_TOKEN = os.environ.get("LOG_TOKEN", "")
+LOG_REPO = os.environ.get("LOG_REPO",
     "nadeemshahzulfi1166-design/anonn-file-link-log")
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6")
@@ -126,7 +126,7 @@ def _gh_log(method, payload=None):
 def load_log_from_github():
     global _log_sha
     if not LOG_TOKEN:
-        print("GITHUB_LOG_TOKEN unset; log is local-only")
+        print("LOG_TOKEN unset; log is local-only")
         return
     try:
         data = _gh_log("GET")
@@ -725,13 +725,13 @@ def _session_crypt(data: bytes) -> bytes:
     return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
 
 def load_session_string():
-    if not GITHUB_LOG_TOKEN:
+    if not LOG_TOKEN:
         return None
     try:
         req = urllib.request.Request(
-            f"https://api.github.com/repos/{GITHUB_LOG_REPO}"
+            f"https://api.github.com/repos/{LOG_REPO}"
             "/contents/session.txt",
-            headers={"Authorization": f"Bearer {GITHUB_LOG_TOKEN}",
+            headers={"Authorization": f"Bearer {LOG_TOKEN}",
                      "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=15) as r:
             saved = json.loads(r.read())
@@ -741,7 +741,7 @@ def load_session_string():
         return None
 
 def save_session_string(value):
-    if not GITHUB_LOG_TOKEN or not value:
+    if not LOG_TOKEN or not value:
         return
     def put(sha=None):
         body = {"message": "Update bot session",
@@ -750,10 +750,10 @@ def save_session_string(value):
         if sha:
             body["sha"] = sha
         req = urllib.request.Request(
-            f"https://api.github.com/repos/{GITHUB_LOG_REPO}"
+            f"https://api.github.com/repos/{LOG_REPO}"
             "/contents/session.txt",
             data=json.dumps(body).encode(), method="PUT",
-            headers={"Authorization": f"Bearer {GITHUB_LOG_TOKEN}",
+            headers={"Authorization": f"Bearer {LOG_TOKEN}",
                      "Accept": "application/vnd.github+json"})
         urllib.request.urlopen(req, timeout=15).read()
     try:
@@ -761,9 +761,9 @@ def save_session_string(value):
     except Exception:
         try:
             req = urllib.request.Request(
-                f"https://api.github.com/repos/{GITHUB_LOG_REPO}"
+                f"https://api.github.com/repos/{LOG_REPO}"
                 "/contents/session.txt",
-                headers={"Authorization": f"Bearer {GITHUB_LOG_TOKEN}",
+                headers={"Authorization": f"Bearer {LOG_TOKEN}",
                          "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 sha = json.loads(r.read())["sha"]
