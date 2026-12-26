@@ -118,8 +118,17 @@ def load_log_from_github():
         _log_sha = data["sha"]
         saved = json.loads(base64.b64decode(data["content"]))
         with _lock:
-            STORE["users"] = saved.get("users", {})
-            STORE["log"] = saved.get("log", [])
+            # Merge, never overwrite: local entries not yet synced survive.
+            seen = {(e.get("chat_id"), e.get("message_id"))
+                    for e in saved.get("log", [])}
+            extra = [e for e in STORE.get("log", [])
+                     if (e.get("chat_id"), e.get("message_id")) not in seen]
+            STORE["log"] = (saved.get("log", []) + extra)[-500:]
+            users = saved.get("users", {})
+            for uid, u in STORE.get("users", {}).items():
+                if uid not in users or u["files"] > users[uid]["files"]:
+                    users[uid] = u
+            STORE["users"] = users
             save_store(STORE)
         print(f"Loaded permanent log: {len(STORE['log'])} files")
     except Exception as e:
@@ -130,7 +139,9 @@ def _sync_log():
     if not LOG_TOKEN:
         return
     with _log_lock:
-        for attempt in range(3):
+        attempt = 0
+        while True:  # retry until synced; log must not be lost
+            attempt += 1
             try:
                 with _lock:
                     payload = {"users": STORE.get("users", {}),
@@ -143,13 +154,13 @@ def _sync_log():
                 _log_sha = _gh_log("PUT", body)["content"]["sha"]
                 return
             except Exception as e:
-                print(f"Log sync attempt {attempt + 1} failed: {e!r}",
+                print(f"Log sync attempt {attempt} failed: {e!r}",
                       file=sys.stderr)
                 try:  # sha may be stale; refresh and retry
                     _log_sha = _gh_log("GET")["sha"]
                 except Exception:
                     pass
-                time.sleep(2)
+                time.sleep(min(60, 2 * attempt))
 
 def sync_log_async():
     threading.Thread(target=_sync_log, daemon=True).start()
