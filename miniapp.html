@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Anonn File Link — My Links</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#070b18;--card:rgba(255,255,255,.055);--card2:rgba(255,255,255,.09);
+--line:rgba(255,255,255,.1);--txt:#eef1ff;--mut:#9aa6cf;--cyan:#22d3ee;
+--vio:#a78bfa;--red:#fb7185;--grn:#34d399;--r:18px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+color:var(--txt);background:
+radial-gradient(600px 320px at 85% -60px,rgba(167,139,250,.35),transparent 60%),
+radial-gradient(560px 300px at -10% 0,rgba(34,211,238,.28),transparent 60%),
+var(--bg);min-height:100vh;padding:18px 16px 40px}
+.wrap{max-width:640px;margin:0 auto}
+header{display:flex;align-items:center;gap:12px;margin:4px 0 16px}
+.logo{width:48px;height:48px;border-radius:15px;display:grid;place-items:center;
+font-size:24px;background:linear-gradient(135deg,var(--cyan),var(--vio));
+box-shadow:0 8px 26px rgba(34,211,238,.35)}
+h1{font-size:1.25rem;margin:0;letter-spacing:.2px}
+.sub{color:var(--mut);font-size:.85rem;margin-top:2px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+padding:12px 8px;text-align:center;backdrop-filter:blur(8px)}
+.stat b{display:block;font-size:1.12rem;background:linear-gradient(90deg,var(--cyan),var(--vio));
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.stat span{font-size:.68rem;color:var(--mut);text-transform:uppercase;letter-spacing:.6px}
+.search{position:sticky;top:10px;z-index:5;display:flex;gap:8px;margin-bottom:14px}
+.search input{flex:1;padding:13px 16px;border-radius:999px;border:1px solid var(--line);
+background:rgba(13,19,40,.88);color:var(--txt);font-size:1rem;outline:none;backdrop-filter:blur(10px)}
+.search input:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(34,211,238,.18)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+padding:14px;margin-bottom:11px;animation:up .35s ease both}
+@keyframes up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.name{font-weight:650;word-break:break-all;line-height:1.35}
+.meta{color:var(--mut);font-size:.82rem;margin:5px 0 11px;display:flex;gap:12px;flex-wrap:wrap}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+button,a.btn{border:0;cursor:pointer;text-decoration:none;font-weight:650;font-size:.86rem;
+padding:9px 14px;border-radius:999px;color:var(--txt);background:var(--card2);
+border:1px solid var(--line);transition:transform .12s,opacity .12s}
+button:active,a.btn:active{transform:scale(.96)}
+.primary{background:linear-gradient(90deg,var(--cyan),var(--vio));color:#081020;border:0}
+.danger{color:var(--red)} .ok{color:var(--grn)}
+.revoked{opacity:.55}.revoked .name{text-decoration:line-through}
+.badge{font-size:.68rem;padding:2px 8px;border-radius:999px;background:rgba(251,113,133,.16);
+color:var(--red);font-weight:700;vertical-align:2px}
+.empty,.notice{text-align:center;color:var(--mut);padding:44px 18px;line-height:1.6}
+.empty .big{font-size:2.6rem;display:block;margin-bottom:8px}
+.skel{height:104px;border-radius:var(--r);margin-bottom:11px;
+background:linear-gradient(100deg,var(--card) 40%,var(--card2) 50%,var(--card) 60%);
+background-size:200% 100%;animation:sh 1.2s infinite}
+@keyframes sh{to{background-position:-200% 0}}
+.more{width:100%;padding:13px;margin-top:4px}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,80px);
+background:#141d3d;border:1px solid var(--line);color:var(--txt);padding:11px 18px;
+border-radius:999px;font-weight:600;transition:transform .3s;z-index:9;max-width:90vw}
+.toast.show{transform:translate(-50%,0)}
+footer{text-align:center;color:var(--mut);font-size:.78rem;margin-top:22px}
+footer b{color:var(--cyan)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="logo">🔗</div>
+  <div><h1>Anonn File Link</h1><div class="sub" id="hello">Your links, counts &amp; control</div></div>
+</header>
+<div class="stats" id="stats"></div>
+<div class="search"><input id="q" type="search" placeholder="🔍 Search your files…" autocomplete="off"></div>
+<main id="list"><div class="skel"></div><div class="skel"></div><div class="skel"></div></main>
+<button class="more" id="more" hidden>Load more</button>
+<footer>⚡ <b>@anonn_file_link_bot</b> — links never expire unless you revoke them</footer>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand();
+  try { tg.setHeaderColor('#070b18'); tg.setBackgroundColor('#070b18'); } catch(e){} }
+const initData = tg ? tg.initData : '';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const haptic = t => { try { tg && tg.HapticFeedback.impactOccurred(t || 'light'); } catch(e){} };
+let toastTimer;
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove('show'),2400); }
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({headers:{
+    'X-Telegram-Init-Data': initData, 'Content-Type':'application/json'}}, opts||{}));
+  const data = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP '+r.status));
+  return data;
+}
+function fmtSize(n){ n=+n||0; const u=['B','KB','MB','GB','TB']; let i=0;
+  while(n>=1024 && i<4){n/=1024;i++;} return (i?n.toFixed(1):n)+' '+u[i]; }
+function fmtTime(ts){ if(!ts) return '';
+  const d=new Date(ts*1000), s=(Date.now()-d)/1000;
+  if(s<3600) return Math.max(1,s/60|0)+'m ago';
+  if(s<86400) return (s/3600|0)+'h ago';
+  if(s<86400*30) return (s/86400|0)+'d ago';
+  return d.toLocaleDateString(); }
+const ICON = n => { n=(n||'').toLowerCase();
+  if(/\.(mp4|mkv|webm|mov|avi|m4v|ts)$/.test(n)) return '🎬';
+  if(/\.(mp3|m4a|ogg|flac|wav)$/.test(n)) return '🎵';
+  if(/\.(zip|rar|7z|tar|gz|xz|iso|apk)$/.test(n)) return '📦';
+  if(/\.(png|jpe?g|gif|webp)$/.test(n)) return '🖼️';
+  if(/\.pdf$/.test(n)) return '📕';
+  return '📄'; };
+let offset = 0, query = '', loading = false;
+function card(l){
+  const av = /^(video|audio)\//.test(l.mime||'');
+  return `<article class="card ${l.revoked?'revoked':''}">
+    <div class="name">${ICON(l.name)} ${esc(l.name)}
+      ${l.revoked?'<span class="badge">REVOKED</span>':''}</div>
+    <div class="meta"><span>📦 ${fmtSize(l.size)}</span>
+      <span>⬇️ ${esc(l.downloads)} downloads</span><span>▶️ ${esc(l.streams)} streams</span>
+      <span>🕘 ${fmtTime(l.ts)}</span></div>
+    <div class="btns">
+      ${l.revoked
+        ? `<button class="ok" data-restore="${esc(l.key)}">♻️ Restore link</button>`
+        : `<a class="btn primary" href="${esc(l.download_url)}">⬇️ Download</a>
+           ${av?`<a class="btn" href="${esc(l.watch_url)}">🎬 Watch</a>`:''}
+           <button data-copy="${esc(l.download_url)}">📋 Copy link</button>
+           <button class="danger" data-revoke="${esc(l.key)}">🚫 Revoke</button>`}
+    </div></article>`;
+}
+async function load(reset){
+  if (loading) return; loading = true;
+  if (reset) { offset = 0; $('list').innerHTML =
+    '<div class="skel"></div><div class="skel"></div>'; }
+  try {
+    const d = await api('/api/miniapp/links?limit=30&offset='+offset+
+      (query ? '&q='+encodeURIComponent(query) : ''));
+    const t = d.totals || {};
+    $('stats').innerHTML =
+      [['🔗',t.links,'Links'],['⬇️',t.downloads,'Downloads'],
+       ['▶️',t.streams,'Streams'],['📦',fmtSize(t.bytes),'Total size']]
+      .map(([i,v,l])=>`<div class="stat"><b>${esc(v??0)}</b><span>${i} ${l}</span></div>`).join('');
+    if (d.user && d.user.first_name)
+      $('hello').textContent = 'Hey ' + d.user.first_name + ' — your links & counts';
+    const html = d.links.map(card).join('');
+    if (reset) $('list').innerHTML = html ||
+      `<div class="empty"><span class="big">${query?'🔍':'📭'}</span>`+
+      (query ? 'No files match “'+esc(query)+'”.'
+             : 'No links yet.<br>Send a file to the bot and it lands here.')+'</div>';
+    else $('list').insertAdjacentHTML('beforeend', html);
+    offset += d.links.length;
+    $('more').hidden = !d.has_more;
+  } catch(e) {
+    $('list').innerHTML = `<div class="notice"><span class="big">⚠️</span><br>`+
+      (initData ? esc(e.message)
+                : 'Open this page from inside Telegram<br>(bot menu button) to see your links.')+
+      `</div>`;
+    $('more').hidden = true;
+  } finally { loading = false; }
+}
+let deb;
+$('q').addEventListener('input', e => { clearTimeout(deb);
+  deb = setTimeout(()=>{ query = e.target.value.trim(); load(true); }, 280); });
+$('more').addEventListener('click', ()=>{ haptic(); load(false); });
+document.addEventListener('click', async e => {
+  const copy = e.target.closest('[data-copy]');
+  const rev  = e.target.closest('[data-revoke]');
+  const res  = e.target.closest('[data-restore]');
+  if (copy) { haptic();
+    try { await navigator.clipboard.writeText(copy.dataset.copy); toast('📋 Link copied'); }
+    catch(_){ toast(copy.dataset.copy); } }
+  const act = rev || res;
+  if (act) {
+    const key = rev ? rev.dataset.revoke : res.dataset.restore;
+    const doIt = async () => { haptic('medium'); act.disabled = true;
+      try { await api('/api/miniapp/revoke', {method:'POST',
+              body: JSON.stringify({key, revoked: !!rev})});
+            toast(rev ? '🚫 Link revoked' : '♻️ Link restored'); load(true); }
+      catch(err){ toast('⚠️ '+err.message); act.disabled = false; } };
+    if (rev && tg && tg.showConfirm)
+      tg.showConfirm('Revoke this link? Anyone opening it will be blocked.', ok => ok && doIt());
+    else doIt();
+  }
+});
+load(true);
+</script>
+</body>
+</html>

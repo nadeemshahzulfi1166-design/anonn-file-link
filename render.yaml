@@ -4,6 +4,15 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: python3 bot.py
+    # /health returns 200 only when Telegram is connected and the
+    # event-loop heartbeat is fresh (503 when wedged/disconnected),
+    # so Render's health gate reflects the bot, not just HTTP.
+    # Restart policy: Render restarts the process automatically if
+    # it exits/crashes and on deploy (SIGTERM first — the bot flushes
+    # its store + permanent log and disconnects cleanly). There is
+    # no restart-policy knob to set in render.yaml; do not add a
+    # second instance (one process owns the Telegram session).
+    healthCheckPath: /health
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
@@ -16,7 +25,9 @@ services:
       # Optional: enables Claude chat replies
       - key: ANTHROPIC_API_KEY
         sync: false
-      - key: GITHUB_TOKEN
+      - key: ADMIN_USER_IDS
         sync: false
-      - key: GITHUB_REPO
+      - key: GITHUB_LOG_TOKEN
+        sync: false
+      - key: GITHUB_LOG_REPO
         sync: false
