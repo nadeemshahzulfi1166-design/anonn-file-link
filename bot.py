@@ -525,7 +525,22 @@ async def on_message(event):
             "🔗 **Anonn File Link**\n\n"
             "Send me any file (up to 2 GB) and I'll turn it into a "
             "direct download link. ⚡\n"
-            "No re-upload, no expiry — it streams straight from Telegram."
+            "No re-upload, no expiry — it streams straight from Telegram.\n\n"
+            "⚠️ **Disclaimer:** Do not use this bot for 18+ content, "
+            "copyrighted material you don't own, or anything illegal. "
+            "You are responsible for the files you share. Abuse = ban. "
+            "See /terms."
+        )
+        return
+    if text.startswith("/terms"):
+        await event.reply(
+            "📜 **Terms — Anonn File Link**\n\n"
+            "• This bot only creates links to files you send it.\n"
+            "• 🚫 No 18+/adult content.\n"
+            "• 🚫 No copyrighted material you don't have rights to share.\n"
+            "• 🚫 Nothing illegal, harmful, or spam.\n"
+            "• You are fully responsible for your files and links.\n"
+            "• Abuse may get you banned and content reported/removed."
         )
         return
     if text.startswith("/reset"):
