@@ -41,6 +41,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telethon import Button, TelegramClient, events
 try:
+    from telethon.sessions import StringSession
+except Exception:
+    StringSession = None
+try:
     from telethon.errors import FloodWaitError
 except Exception:  # local test stub
     class FloodWaitError(Exception):
@@ -716,6 +720,57 @@ async def on_message(event):
     await event.reply(reply)
 
 
+def _session_crypt(data: bytes) -> bytes:
+    key = hashlib.sha256((BOT_TOKEN + "anonn-session").encode()).digest()
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+def load_session_string():
+    if not GITHUB_LOG_TOKEN:
+        return None
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_LOG_REPO}"
+            "/contents/session.txt",
+            headers={"Authorization": f"Bearer {GITHUB_LOG_TOKEN}",
+                     "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            saved = json.loads(r.read())
+        raw = base64.b64decode(saved["content"])
+        return _session_crypt(raw).decode()
+    except Exception:
+        return None
+
+def save_session_string(value):
+    if not GITHUB_LOG_TOKEN or not value:
+        return
+    def put(sha=None):
+        body = {"message": "Update bot session",
+                "content": base64.b64encode(
+                    _session_crypt(value.encode())).decode()}
+        if sha:
+            body["sha"] = sha
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_LOG_REPO}"
+            "/contents/session.txt",
+            data=json.dumps(body).encode(), method="PUT",
+            headers={"Authorization": f"Bearer {GITHUB_LOG_TOKEN}",
+                     "Accept": "application/vnd.github+json"})
+        urllib.request.urlopen(req, timeout=15).read()
+    try:
+        put()
+    except Exception:
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/repos/{GITHUB_LOG_REPO}"
+                "/contents/session.txt",
+                headers={"Authorization": f"Bearer {GITHUB_LOG_TOKEN}",
+                         "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                sha = json.loads(r.read())["sha"]
+            put(sha)
+        except Exception as e:
+            print(f"Session save failed: {e}")
+
 async def main():
     global _client, _loop
     missing = [n for n, v in [
@@ -728,12 +783,16 @@ async def main():
     _loop = asyncio.get_running_loop()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    _client = TelegramClient(SESSION_FILE, int(API_ID), API_HASH)
+    saved_session = load_session_string()
+    session = StringSession(saved_session) if StringSession else SESSION_FILE
+    _client = TelegramClient(session, int(API_ID), API_HASH)
     _client.add_event_handler(on_message, events.NewMessage(incoming=True))
     _client.add_event_handler(on_callback, events.CallbackQuery)
     while True:  # FloodWait: sleep it out, never crash-loop
         try:
             await _client.start(bot_token=BOT_TOKEN)
+            if StringSession:
+                save_session_string(_client.session.save())
             break
         except FloodWaitError as e:
             print(f"FloodWait {e.seconds}s; sleeping")
