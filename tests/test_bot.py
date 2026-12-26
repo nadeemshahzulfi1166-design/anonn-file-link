@@ -14,6 +14,7 @@ os.environ.setdefault("PUBLIC_BASE_URL", "https://example.com")
 # Stub telethon so tests run without the dependency installed.
 telethon = types.ModuleType("telethon")
 telethon.TelegramClient = object
+telethon.Button = types.SimpleNamespace(url=lambda text, url: (text, url))
 events = types.ModuleType("telethon.events")
 events.NewMessage = lambda **kw: None
 telethon.events = events
@@ -44,8 +45,9 @@ class FakeEvent:
     message = FakeMessage()
     replies = []
 
-    async def reply(self, text):
+    async def reply(self, text, buttons=None):
         self.replies.append(text)
+        self.buttons = buttons
 
 
 def test_big_file_gets_signed_link():
@@ -54,9 +56,19 @@ def test_big_file_gets_signed_link():
     asyncio.run(bot.on_message(event))
     text = event.replies[-1]
     assert "https://example.com/d/" in text
-    assert "99_7" in text
+    assert "1.5 GB" in text
     assert "test-token" not in text
-    assert bot.STORE["files"]["99_7"]["size"] == FakeFile.size
+    assert event.buttons and event.buttons[0][0] == "Download"
+    # Stateless: metadata decodes from the link itself, no store needed.
+    payload = text.rsplit("/", 1)[-1]
+    meta = bot.decode_link(payload)
+    assert meta["chat_id"] == 99 and meta["message_id"] == 7
+    assert meta["size"] == FakeFile.size
+
+
+def test_human_size():
+    assert bot.human_size(25) == "25 B"
+    assert bot.human_size(214 * 1024 * 1024) == "214.0 MB"
 
 
 def test_sign_verify():
@@ -66,5 +78,6 @@ def test_sign_verify():
 
 if __name__ == "__main__":
     test_big_file_gets_signed_link()
+    test_human_size()
     test_sign_verify()
     print("all tests passed")

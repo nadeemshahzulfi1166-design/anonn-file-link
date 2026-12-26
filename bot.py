@@ -26,6 +26,7 @@ Optional:
 """
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -37,7 +38,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from telethon import TelegramClient, events
+from telethon import Button, TelegramClient, events
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 API_ID = os.environ.get("TELEGRAM_API_ID", "")
@@ -84,8 +85,25 @@ def sign(key):
     return hmac.new(LINK_SECRET.encode(), key.encode(), hashlib.sha256).hexdigest()[:32]
 
 
-def direct_link(key):
-    return f"{PUBLIC_BASE_URL}/d/{sign(key)}/{urllib.parse.quote(key)}"
+def direct_link(meta):
+    """Stateless signed link: metadata rides in the URL, so links survive
+    restarts/redeploys (free hosts wipe local files like data.json)."""
+    payload = base64.urlsafe_b64encode(
+        json.dumps(meta, separators=(",", ":")).encode()
+    ).decode().rstrip("=")
+    return f"{PUBLIC_BASE_URL}/d/{sign(payload)}/{payload}"
+
+
+def decode_link(payload):
+    pad = "=" * (-len(payload) % 4)
+    return json.loads(base64.urlsafe_b64decode(payload + pad))
+
+
+def human_size(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
 
 
 def file_key(chat_id, message_id):
@@ -110,11 +128,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts = parsed.path.split("/")
         if len(parts) == 4 and parts[1] == "d":
-            sig, key = parts[2], urllib.parse.unquote(parts[3])
-            if not hmac.compare_digest(sig, sign(key)):
+            sig, payload = parts[2], urllib.parse.unquote(parts[3])
+            if not hmac.compare_digest(sig, sign(payload)):
                 self.send_error(403, "Bad link signature")
                 return
-            meta = STORE["files"].get(key)
+            try:
+                meta = decode_link(payload)
+            except Exception:
+                meta = STORE["files"].get(payload)  # old-style links
             if not meta:
                 self.send_error(404, "Unknown file")
                 return
@@ -138,21 +159,21 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         length = end - start + 1
 
-        async def fetch_chunks():
+        # Stream chunk-by-chunk: first byte goes out immediately and a
+        # 2 GB file never sits in RAM (free hosts have ~512 MB).
+        async def open_stream():
             message = await _client.get_messages(meta["chat_id"], ids=meta["message_id"])
             if not message or not message.media:
                 raise RuntimeError("message/media gone")
-            chunks = []
-            async for chunk in _client.iter_download(
-                message.media, offset=start, limit=length, chunk_size=1024 * 1024
-            ):
-                chunks.append(chunk)
-                if sum(len(c) for c in chunks) >= length:
-                    break
-            return b"".join(chunks)[:length]
+            return _client.iter_download(
+                message.media, offset=start, chunk_size=512 * 1024
+            )
 
         try:
-            data = asyncio.run_coroutine_threadsafe(fetch_chunks(), _loop).result(timeout=900)
+            ait = asyncio.run_coroutine_threadsafe(open_stream(), _loop).result(timeout=120)
+            first = asyncio.run_coroutine_threadsafe(ait.__anext__(), _loop).result(timeout=300)
+        except StopAsyncIteration:
+            first = b""
         except Exception as e:
             print(f"Stream error: {e!r}", file=sys.stderr)
             self.send_error(502, "Could not fetch file from Telegram")
@@ -167,10 +188,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         if range_header:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(length))
         self.end_headers()
-        self.wfile.write(data)
 
+        remaining = length
+        chunk = first
+        while remaining > 0:
+            if not chunk:
+                break
+            piece = chunk[:remaining]
+            try:
+                self.wfile.write(piece)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            remaining -= len(piece)
+            if remaining <= 0:
+                break
+            try:
+                chunk = asyncio.run_coroutine_threadsafe(
+                    ait.__anext__(), _loop
+                ).result(timeout=300)
+            except StopAsyncIteration:
+                break
+            except Exception as e:
+                print(f"Stream error mid-download: {e!r}", file=sys.stderr)
+                break
 
 # ------------------------------------------------------------- GitHub (opt)
 
@@ -237,21 +279,23 @@ async def on_message(event):
         file = message.file
         name = (file.name if file else None) or f"file_{message.id}"
         size = file.size if file else 0
-        key = file_key(event.chat_id, message.id)
-        with _lock:
-            STORE["files"][key] = {
-                "chat_id": event.chat_id,
-                "message_id": message.id,
-                "name": name,
-                "size": size,
-                "mime": file.mime_type if file else None,
-            }
-            save_store(STORE)
+        meta = {
+            "chat_id": event.chat_id,
+            "message_id": message.id,
+            "name": name,
+            "size": size,
+            "mime": file.mime_type if file else None,
+        }
         if not PUBLIC_BASE_URL:
             await event.reply("PUBLIC_BASE_URL is not set on the server yet.")
             return
+        link = direct_link(meta)
         await event.reply(
-            f"Direct download link for {name} ({size / 1048576:.1f} MB):\n{direct_link(key)}"
+            f"Your Link Generated!\n"
+            f"File name: {name}\n"
+            f"File size: {human_size(size)}\n"
+            f"Download: {link}",
+            buttons=[Button.url("Download", link)],
         )
         return
 
