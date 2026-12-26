@@ -1,0 +1,13 @@
+services:
+  - type: worker
+    name: quil-telegram-bot
+    runtime: python
+    buildCommand: "true"
+    startCommand: python3 bot.py
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: CLAUDE_MODEL
+        value: claude-sonnet-5-6
