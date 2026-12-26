@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quil File Link — Telegram file to direct download link, FileToLink-style.
+"""Anonn File Link — Telegram file to direct download link, FileToLink-style.
 
 Zero-storage architecture: files stay on Telegram's servers. The bot only
 stores metadata (chat/message id, name, size) and replies with a signed
@@ -119,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/health"):
-            body = b"Quil File Link is running."
+            body = b"Anonn File Link is running."
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
@@ -248,7 +248,7 @@ def ask_claude(messages):
         data=json.dumps({
             "model": MODEL,
             "max_tokens": 1024,
-            "system": "You are Quil File Link, a Telegram bot that turns files "
+            "system": "You are Anonn File Link, a Telegram bot that turns files "
                       "into downloadable direct links. Be brief and helpful.",
             "messages": messages,
         }).encode(),
@@ -303,7 +303,7 @@ async def on_message(event):
 
     if text.startswith(("/start", "/help")):
         await event.reply(
-            "🔗 **Quil File Link**\n\n"
+            "🔗 **Anonn File Link**\n\n"
             "Send me any file (up to 2 GB) and I'll turn it into a "
             "direct download link. ⚡\n"
             "No re-upload, no expiry — it streams straight from Telegram."
@@ -372,7 +372,7 @@ async def main():
     _client = TelegramClient(SESSION_FILE, int(API_ID), API_HASH)
     _client.add_event_handler(on_message, events.NewMessage(incoming=True))
     await _client.start(bot_token=BOT_TOKEN)
-    print(f"Quil File Link running on port {PORT} (public: {PUBLIC_BASE_URL or 'unset'})")
+    print(f"Anonn File Link running on port {PORT} (public: {PUBLIC_BASE_URL or 'unset'})")
     await _client.run_until_disconnected()
 
 
