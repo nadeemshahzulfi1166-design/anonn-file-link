@@ -272,7 +272,7 @@ def ask_claude(messages):
 
 # ------------------------------------------------------------ Telegram side
 
-def record_use(event, name, size):
+def record_use(event, name, size, meta=None):
     """Track who used the bot + log the file (for owner /admin)."""
     sender = event.sender
     uname = getattr(sender, "username", None)
@@ -292,6 +292,9 @@ def record_use(event, name, size):
         STORE.setdefault("log", []).append({
             "time": now, "user": display, "username": uname,
             "user_id": event.sender_id, "file": name, "size": size,
+            "chat_id": (meta or {}).get("chat_id"),
+            "message_id": (meta or {}).get("message_id"),
+            "mime": (meta or {}).get("mime"),
         })
         STORE["log"] = STORE["log"][-200:]
         save_store(STORE)
@@ -328,6 +331,137 @@ def admin_report():
                  "file alerts in your DM are the permanent log.")
     return "\n".join(lines)
 
+# ------------------------------------------------------- Admin panel UI
+# Cool style (researched): one panel message edited in place per tap,
+# emoji section headers, divider lines, 2-button rows, back/refresh.
+
+def _short(text, n=38):
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+def admin_home():
+    users, log = STORE.get("users", {}), STORE.get("log", [])
+    total = sum(u["files"] for u in users.values())
+    size = sum(u["bytes"] for u in users.values())
+    text = ("👑 **Admin Panel — Anonn File Link**\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"👥 **{len(users)}** users   📂 **{total}** files   "
+            f"📦 **{human_size(size)}**\n"
+            "━━━━━━━━━━━━━━━\n"
+            "Pick a section 👇")
+    buttons = [
+        [Button.inline(f"👥 Users ({len(users)})", b"adm:users"),
+         Button.inline("🕘 Recent Files", b"adm:recent")],
+        [Button.inline("🔄 Refresh", b"adm:home")],
+    ]
+    return text, buttons
+
+def admin_users():
+    users = STORE.get("users", {})
+    ranked = sorted(users.items(), key=lambda kv: kv[1]["files"], reverse=True)
+    lines = ["👥 **Select a user**", "━━━━━━━━━━━━━━━"]
+    buttons = []
+    for uid, u in ranked[:15]:
+        handle = f" @{u['username']}" if u.get("username") else ""
+        lines.append(f"👤 **{u['name']}**{handle} — {u['files']} files · "
+                     f"{human_size(u['bytes'])}")
+        buttons.append([Button.inline(
+            _short(f"👤 {u['name']} · {u['files']} files"),
+            f"adm:u:{uid}".encode())])
+    if not ranked:
+        lines.append("Nobody has used it yet.")
+    buttons.append([Button.inline("🔙 Back", b"adm:home")])
+    return "\n".join(lines), buttons
+
+def _file_button(e):
+    return [Button.inline(
+        _short(f"📄 {e['file']} ({human_size(e['size'])})"),
+        f"adm:f:{e.get('chat_id')}:{e.get('message_id')}".encode())]
+
+def admin_user(uid):
+    u = STORE.get("users", {}).get(uid, {})
+    mine = [e for e in STORE.get("log", []) if str(e["user_id"]) == uid]
+    handle = f" (@{u['username']})" if u.get("username") else ""
+    lines = [f"👤 **{u.get('name', uid)}**{handle}", "━━━━━━━━━━━━━━━",
+             f"📂 {u.get('files', 0)} files · 📦 {human_size(u.get('bytes', 0))}",
+             f"🕘 Last: {u.get('last', '-')}", "",
+             "Tap a file to fetch it 👇"]
+    buttons = [_file_button(e) for e in mine[-15:][::-1]]
+    buttons.append([Button.inline("🔙 Users", b"adm:users"),
+                    Button.inline("🏠 Panel", b"adm:home")])
+    return "\n".join(lines), buttons
+
+def admin_recent():
+    log = STORE.get("log", [])[-15:][::-1]
+    lines = ["🕘 **Recent files**", "━━━━━━━━━━━━━━━",
+             "Tap a file to fetch it 👇"]
+    buttons = [_file_button(e) for e in log]
+    if not log:
+        lines.append("No files logged yet.")
+    buttons.append([Button.inline("🔙 Back", b"adm:home")])
+    return "\n".join(lines), buttons
+
+def _find_log(chat_id, message_id):
+    for e in reversed(STORE.get("log", [])):
+        if str(e.get("chat_id")) == chat_id and str(e.get("message_id")) == message_id:
+            return e
+    return None
+
+def admin_file(chat_id, message_id):
+    e = _find_log(chat_id, message_id)
+    if not e:
+        return ("⚠️ That log entry is gone (server restarted).",
+                [[Button.inline("🏠 Panel", b"adm:home")]])
+    meta = {"chat_id": e["chat_id"], "message_id": e["message_id"],
+            "name": e["file"], "size": e["size"], "mime": e.get("mime")}
+    link = direct_link(meta) if PUBLIC_BASE_URL else ""
+    text = (f"📄 **{e['file']}**\n━━━━━━━━━━━━━━━\n"
+            f"👤 {e['user']}\n📦 {human_size(e['size'])}\n🕘 {e['time']}")
+    buttons = []
+    if link:
+        buttons.append([Button.url("⬇️ Download Link", link)])
+    buttons.append([Button.inline("📤 Fetch File Here",
+                    f"adm:get:{chat_id}:{message_id}".encode())])
+    buttons.append([Button.inline("🔙 User", f"adm:u:{e['user_id']}".encode()),
+                    Button.inline("🏠 Panel", b"adm:home")])
+    return text, buttons
+
+async def on_callback(event):
+    if event.sender_id not in ADMIN_IDS:
+        await event.answer("⛔ Admin only.", alert=True)
+        return
+    data = event.data.decode()
+    try:
+        if data == "adm:home":
+            text, buttons = admin_home()
+        elif data == "adm:users":
+            text, buttons = admin_users()
+        elif data == "adm:recent":
+            text, buttons = admin_recent()
+        elif data.startswith("adm:u:"):
+            text, buttons = admin_user(data[6:])
+        elif data.startswith("adm:f:"):
+            _, _, chat_id, message_id = data.split(":", 3)
+            text, buttons = admin_file(chat_id, message_id)
+        elif data.startswith("adm:get:"):
+            _, _, chat_id, message_id = data.split(":", 3)
+            e = _find_log(chat_id, message_id)
+            if not e or e.get("chat_id") is None:
+                await event.answer("⚠️ File no longer fetchable.", alert=True)
+                return
+            await event.answer("📤 Fetching file…")
+            await _client.forward_messages(
+                event.sender_id, int(message_id), from_peer=int(chat_id))
+            return
+        else:
+            await event.answer()
+            return
+        await event.edit(text, buttons=buttons)
+        await event.answer()
+    except Exception as e:
+        print(f"Admin callback error: {e!r}", file=sys.stderr)
+        await event.answer("⚠️ Something failed.", alert=True)
+
+
 async def on_message(event):
     if ALLOWED and event.sender_id not in ALLOWED:
         await event.reply("Sorry, this bot is private.")
@@ -349,7 +483,7 @@ async def on_message(event):
         if not PUBLIC_BASE_URL:
             await event.reply("PUBLIC_BASE_URL is not set on the server yet.")
             return
-        display, uname = record_use(event, name, size)
+        display, uname = record_use(event, name, size, meta)
         link = direct_link(meta)
         for admin_id in ADMIN_IDS:
             if admin_id != event.sender_id:
@@ -382,7 +516,8 @@ async def on_message(event):
         if event.sender_id not in ADMIN_IDS:
             await event.reply("⛔ Admin only.")
             return
-        await event.reply(admin_report())
+        text, buttons = admin_home()
+        await event.reply(text, buttons=buttons)
         return
     if text.startswith(("/start", "/help")):
         await event.reply(
@@ -454,6 +589,7 @@ async def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     _client = TelegramClient(SESSION_FILE, int(API_ID), API_HASH)
     _client.add_event_handler(on_message, events.NewMessage(incoming=True))
+    _client.add_event_handler(on_callback, events.CallbackQuery)
     await _client.start(bot_token=BOT_TOKEN)
     print(f"Anonn File Link running on port {PORT} (public: {PUBLIC_BASE_URL or 'unset'})")
     await _client.run_until_disconnected()
