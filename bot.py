@@ -299,42 +299,34 @@ def record_use(event, name, size):
 
 
 def admin_report():
+    """Clean user-wise log: one section per user, their files under them."""
     users = STORE.get("users", {})
     log = STORE.get("log", [])
     total_files = sum(u["files"] for u in users.values())
     total_bytes = sum(u["bytes"] for u in users.values())
     lines = [
         "👑 **Admin — Anonn File Link**",
-        "",
-        f"👥 Users: {len(users)}",
-        f"📂 Files linked: {total_files} ({human_size(total_bytes)})",
-        "",
-        "**Top users:**",
+        f"👥 {len(users)} users · 📂 {total_files} files · 📦 {human_size(total_bytes)}",
+        "━━━━━━━━━━━━━━━",
     ]
-    top = sorted(users.values(), key=lambda u: u["files"], reverse=True)[:10]
-    if top:
-        for u in top:
-            handle = f" (@{u['username']})" if u.get("username") else ""
-            lines.append(
-                f"• {u['name']}{handle} — {u['files']} files, "
-                f"{human_size(u['bytes'])}, last {u['last']}"
-            )
-    else:
-        lines.append("• nobody yet")
-    lines += ["", "**Recent files:**"]
-    if log:
-        for e in log[-15:][::-1]:
-            handle = f" (@{e['username']})" if e.get("username") else ""
-            lines.append(
-                f"• {e['time']} — {e['user']}{handle}: "
-                f"{e['file']} ({human_size(e['size'])})"
-            )
-    else:
-        lines.append("• none yet")
-    lines += ["", "🔸 Stats reset when the free server restarts; "
-              "file alerts in your DM are the permanent log."]
+    if not users:
+        lines.append("Nobody has used it yet.")
+    # Most active users first
+    ranked = sorted(users.items(), key=lambda kv: kv[1]["files"], reverse=True)
+    for uid, u in ranked[:10]:
+        handle = f" (@{u['username']})" if u.get("username") else ""
+        lines.append(f"👤 **{u['name']}**{handle}")
+        lines.append(
+            f"   {u['files']} files · {human_size(u['bytes'])} · "
+            f"last {u['last']}"
+        )
+        mine = [e for e in log if str(e["user_id"]) == uid][-5:][::-1]
+        for e in mine:
+            lines.append(f"   📄 {e['file']} ({human_size(e['size'])}) — {e['time']}")
+        lines.append("")
+    lines.append("🔸 Stats reset when the free server restarts; "
+                 "file alerts in your DM are the permanent log.")
     return "\n".join(lines)
-
 
 async def on_message(event):
     if ALLOWED and event.sender_id not in ALLOWED:

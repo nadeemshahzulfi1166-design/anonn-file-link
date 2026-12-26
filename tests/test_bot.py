@@ -83,7 +83,7 @@ def test_admin_only_and_stats():
     bot.STORE = {"files": {}, "chats": {}, "users": {}, "log": []}
     bot.record_use(FakeEvent(), "rom.zip", 1024)
     report = bot.admin_report()
-    assert "Users: 1" in report and "rom.zip" in report
+    assert "1 users" in report and "rom.zip" in report
     # non-admin is refused
     class E(FakeEvent):
         sender_id = 7
