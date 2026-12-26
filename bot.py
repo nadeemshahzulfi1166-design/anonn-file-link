@@ -171,6 +171,102 @@ ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x
 }
 
+# ------------------------------------------------- Anonn bot catalog
+# Single source of truth for cross-promo, fields aligned with the
+# Manager catalog.json (id/name/username/emoji/tagline/status/
+# category). Adding a future bot = ONE new line here; flip its
+# status to "live" and generic cross-promo buttons pick it up
+# automatically (self is always excluded). An entry may carry an
+# explicit "url" instead of relying on the t.me/<username> form.
+SELF_BOT_ID = "file-link"
+BOTS = [
+    {"id": "file-link", "name": "Anonn File Link", "username": "anonn_file_link_bot", "emoji": "🔗", "tagline": "Telegram file → direct download & stream link, up to 2 GB.", "status": "live", "category": "files"},
+    {"id": "unzip", "name": "Anonn Unzip", "username": "anonn_unzip_bot", "emoji": "📦", "tagline": "Extract & merge archives — preview first, pick only what you need.", "status": "soon", "category": "files"},
+    {"id": "convert", "name": "Anonn Convert", "username": "anonn_convert_bot", "emoji": "🔄", "tagline": "Convert & compress files: PDF, image, doc, audio, video, OCR.", "status": "soon", "category": "media"},
+    {"id": "quote", "name": "Anonn Quote", "username": "anonn_quote_bot", "emoji": "💬", "tagline": "Turn any message into a beautiful quote sticker.", "status": "soon", "category": "fun"},
+    {"id": "manager", "name": "Anonn Manager", "username": "anonn_manager_bot", "emoji": "🧭", "tagline": "Every Anonn bot, one tap away.", "status": "soon", "category": "meta"},
+]
+
+def bot_by_id(bot_id, bots=None):
+    for entry in (BOTS if bots is None else bots):
+        if entry.get("id") == bot_id:
+            return entry
+    return None
+
+def bot_url(entry, source):
+    """Tracked t.me link for a catalog entry (or bot id)."""
+    if isinstance(entry, str):
+        entry = bot_by_id(entry) or {}
+    base = (entry.get("url") or
+            f"https://t.me/{entry.get('username', '')}").rstrip("/")
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}start={source}"
+
+def cross_promo_button(bot_id, source, label=None):
+    """One cross-promo URL button built from the catalog entry:
+    emoji always comes from config, label defaults to the bot name."""
+    entry = bot_by_id(bot_id) or {}
+    short = str(entry.get("name", bot_id)).removeprefix("Anonn ")
+    text = f"{entry.get('emoji', '🤖')} {label or short}"
+    if entry.get("status") == "soon" and label is None:
+        text += " · soon"
+    return Button.url(text, bot_url(entry, source))
+
+def cross_promo_buttons(source, statuses=("live",), bots=None):
+    """Auto-generated cross-promo rows (2 per row) for every catalog
+    bot except self whose status is in `statuses`. Generic surfaces
+    use live-only so unlaunched bots never get dead buttons;
+    contextual surfaces (archive → Unzip) call cross_promo_button
+    directly for their one relevant bot."""
+    rows, row = [], []
+    for entry in (BOTS if bots is None else bots):
+        if entry.get("id") == SELF_BOT_ID:
+            continue
+        if entry.get("username") == (bot_by_id(SELF_BOT_ID) or {}).get(
+                "username"):
+            continue
+        if entry.get("status") not in statuses:
+            continue
+        short = str(entry.get("name", "")).removeprefix("Anonn ")
+        label = f"{entry.get('emoji', '🤖')} {short}"
+        if entry.get("status") == "soon":
+            label += " · soon"
+        row.append(Button.url(label, bot_url(entry, source)))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+# ------------------------------------------------------------ UI kit
+SEP = "━━━━━━━━━━━━━━━"  # one clean separator on every screen
+
+def back_button(uid=None):
+    # tu() is defined in the i18n section below; resolved at call
+    # time, so the label follows the user's saved language.
+    label = tu(uid, "back") if uid is not None else "🔙 Back"
+    return Button.inline(label, b"ui:home")
+
+def request_bot_button(uid=None):
+    """Big full-width bottom row: 💡 Request a Free Bot."""
+    label = tu(uid, "request_bot") if uid is not None \
+        else "💡 Request a Free Bot"
+    return [Button.inline(label, b"ui:request_bot")]
+
+def with_back(buttons, uid=None):
+    """Append the standard Back row unless one is already present,
+    so no screen can trap the user and Back never doubles up."""
+    rows = [list(row) for row in (buttons or [])]
+    for row in rows:
+        for b in row:
+            data = b[1] if isinstance(b, (list, tuple)) and len(b) > 1 \
+                else getattr(b, "data", None)
+            if data == b"ui:home":
+                return rows
+    rows.append([back_button(uid)])
+    return rows
+
 # ------------------------------------------- Performance / connection tuning
 # All optional; defaults are the tuned values, env only overrides.
 # Streaming: 1 MiB MTProto requests (Telegram's max per getFile, was
@@ -613,14 +709,15 @@ def guarded_handler(name, fn):
             try:  # tell the user, but a failed reply changes nothing
                 if name == "callback" and hasattr(event, "answer"):
                     await event.answer(
-                        "⚠️ Something failed — try Help/Support.",
+                        tu(getattr(event, "sender_id", None),
+                           "err_failed_short"),
                         alert=True)
                 elif name == "inline" and hasattr(event, "answer"):
                     await event.answer([], cache_time=0, private=True)
                 elif hasattr(event, "reply"):
+                    _uid = getattr(event, "sender_id", None)
                     view, buttons = error_view(
-                        "⚠️ Something failed on my side — "
-                        "please try again.")
+                        tu(_uid, "err_generic"), uid=_uid)
                     await event.reply(view, buttons=buttons)
             except Exception:
                 pass
@@ -690,6 +787,8 @@ def pending_snapshot(now=None):
             "pw_awaiting": _triples("_pw_awaiting"),
             "zip_search_awaiting": _triples("_zip_search_awaiting"),
             "support_awaiting": _expiries("_support_awaiting"),
+            "bot_request_awaiting": _expiries(
+                "_bot_request_awaiting"),
             "search_awaiting": _expiries("_search_awaiting"),
             "support_reply_awaiting": {
                 str(uid): str(tid) for uid, tid in
@@ -729,7 +828,8 @@ def prune_pending(now=None):
                     and value[2] > now):
                 _pending_dict(name).pop(uid, None)
                 removed += 1
-    for name in ("_support_awaiting", "_search_awaiting"):
+    for name in ("_support_awaiting", "_search_awaiting",
+                 "_bot_request_awaiting"):
         for uid, exp in list(_pending_dict(name).items()):
             if not isinstance(exp, (int, float)) or exp <= now:
                 _pending_dict(name).pop(uid, None)
@@ -823,6 +923,8 @@ def restore_pending(now=None):
                          "_zip_search_awaiting", "dropped")
         _restore_expiries("support_awaiting", "_support_awaiting",
                           "support")
+        _restore_expiries("bot_request_awaiting",
+                          "_bot_request_awaiting", "dropped")
         _restore_expiries("search_awaiting", "_search_awaiting",
                           "dropped")
         # States with no own expiry resume only from a fresh snapshot.
@@ -1237,8 +1339,8 @@ def safe_inline_mime(mime):
 
 _loop = None
 START_TIME = time.time()
-BOT_USERNAME = "anonn_file_link_bot"
-UNZIP_BOT_USERNAME = "anonn_unzip_bot"
+BOT_USERNAME = bot_by_id(SELF_BOT_ID)["username"]
+UNZIP_BOT_USERNAME = bot_by_id("unzip")["username"]
 # --- Differentiation / BotFather copy (username unchanged) ---
 # USP vs dead/force-sub file-to-link rivals: alive, no force-subscribe
 # wall, watch page, revoke+counts, password/expiry, playlist+M3U,
@@ -1266,6 +1368,9 @@ BOT_COMMANDS = (
     ("support", "Message the admin (you get a ticket ID)"),
     ("terms", "Terms of use"),
     ("paysupport", "Payment help (this bot is free)"),
+    ("top", "Most downloaded file types"),
+    ("lang", "Choose language 🌐"),
+    ("share", "Share this bot"),
 )
 def bot_link(source, username=None):
     """Tracked t.me link; one unique src_* per surface."""
@@ -1280,14 +1385,11 @@ SOURCE_LINKS = {
     "playlist_footer": bot_link("src_playlist"),
     "inline": bot_link("src_inline"),
     "guest": bot_link("src_guest"),
-    "cross_unzip_archive": bot_link("src_filelink_archive",
-                                     UNZIP_BOT_USERNAME),
-    "cross_unzip_zip_preview": bot_link("src_filelink_zip_preview",
-                                         UNZIP_BOT_USERNAME),
-    "cross_unzip_zip_entry": bot_link("src_filelink_zip_entry",
-                                       UNZIP_BOT_USERNAME),
-    "cross_unzip_help_zip": bot_link("src_filelink_help_zip",
-                                      UNZIP_BOT_USERNAME),
+    "cross_unzip_archive": bot_url("unzip", "src_filelink_archive"),
+    "cross_unzip_zip_preview": bot_url("unzip",
+                                       "src_filelink_zip_preview"),
+    "cross_unzip_zip_entry": bot_url("unzip", "src_filelink_zip_entry"),
+    "cross_unzip_help_zip": bot_url("unzip", "src_filelink_help_zip"),
     "directory_botsarchive": bot_link("src_dir_botsarchive"),
     "directory_botlist": bot_link("src_dir_botlist"),
     "directory_tgbots": bot_link("src_dir_tgbots"),
@@ -1456,10 +1558,10 @@ _log_load_ok = False  # True only after a successful GitHub load:
 # prepended, deduped against the tail in case a sync was interrupted
 # after writing shards but before writing the new log.json.
 LOG_ARCHIVE_KEYS = ("log", "broadcasts", "tickets", "ai_log",
-                    "admin_log")
+                    "admin_log", "bot_requests")
 LOG_SYNC_LIMIT = 850_000  # bytes of JSON; safely under the ~1 MB cap
 _ARCHIVE_RE = re.compile(
-    r"^log-archive-(log|broadcasts|tickets|ai_log|admin_log)"
+    r"^log-archive-(log|broadcasts|tickets|ai_log|admin_log|bot_requests)"
     r"-(\d{4,})\.json$")
 _archive_counts = {}  # key -> # oldest entries known archived (monotonic)
 
@@ -1596,9 +1698,37 @@ def load_log_from_github():
                              if _entry_key(e) not in _seen]
                 STORE[_k] = base + extra
             users = saved.get("users", {})
-            for uid, u in STORE.get("users", {}).items():
-                if uid not in users or u["files"] > users[uid]["files"]:
+            if not isinstance(users, dict):
+                users = {}
+            local_users = STORE.get("users", {})
+            if not isinstance(local_users, dict):
+                local_users = {}
+            def _files(rec):
+                files = rec.get("files")
+                return files if isinstance(files, (int, float)) \
+                    and not isinstance(files, bool) else 0
+            for uid, u in local_users.items():
+                if not isinstance(u, dict):
+                    continue
+                saved_u = users.get(uid)
+                if not isinstance(saved_u, dict):
                     users[uid] = u
+                    continue
+                # Higher file count is the fuller record, but a
+                # lang-only/sparse record must neither crash the
+                # merge (killing permanent-log load) nor lose its
+                # language to the other side. Local lang wins when
+                # present: data.json is at least as new as the
+                # last async permanent-log sync.
+                if _files(u) >= _files(saved_u):
+                    merged = dict(saved_u)
+                    merged.update(u)
+                else:
+                    merged = dict(u)
+                    merged.update(saved_u)
+                    if u.get("lang"):
+                        merged["lang"] = u["lang"]
+                users[uid] = merged
             STORE["users"] = users
             STORE["admins"] = sorted(set(STORE.get("admins", []))
                                      | set(saved.get("admins", [])))
@@ -1707,6 +1837,7 @@ def _log_payload_and_shards():
                    "ai_usage": STORE.get("ai_usage", {}),
                    "ai_log": STORE.get("ai_log", []),
                    "admin_log": STORE.get("admin_log", []),
+                   "bot_requests": STORE.get("bot_requests", []),
                    "boots": STORE.get("boots", []),
                    "pending": pending_snapshot()
                    if _pending_restored
@@ -2114,18 +2245,19 @@ def record_failure(kind="error"):
     sync_log_async()
     return STORE["failures"]
 
-def error_view(message, retry=True):
+def error_view(message, retry=True, uid=None):
     """User-facing error + recovery buttons. Never name internals."""
     row = []
     if retry:
-        row.append(Button.inline("🔁 Retry", b"ui:retry"))
-    row += [Button.inline("❓ Help", b"ui:help"),
-            Button.inline("💬 Support", b"ui:support")]
-    return message, [row]
+        row.append(Button.inline(tu(uid, "retry"), b"ui:retry"))
+    row.append(Button.inline(tu(uid, "help"), b"ui:help"))
+    return message, with_back(
+        [row, [Button.inline(tu(uid, "support"), b"ui:support")]],
+        uid)
 
 def confirm_view(title, body, confirm_data, cancel_data,
                  confirm_label="✅ Confirm"):
-    return (f"⚠️ **{title}**\n\n{body}\n\nAre you sure?",
+    return (f"⚠️ **{title}**\n{SEP}\n{body}\n\nAre you sure?",
             [[Button.inline(confirm_label, confirm_data),
               Button.inline("✖️ Cancel", cancel_data)]])
 
@@ -2145,7 +2277,8 @@ def rate_limit_view(user_id, now=None):
             f"({human_eta(reset - now)}).") if reset else " Try again soon."
     return error_view(
         f"⏳ **Rate limit reached** — {RATE_LIMIT} files per "
-        f"{human_duration(RATE_WINDOW)}.{when}", retry=False)
+        f"{human_duration(RATE_WINDOW)}.{when}", retry=False,
+        uid=user_id)
 
 def record_hit(meta, kind):
     """Count a download/stream (kind 'd'/'s'); sync debounced 30s so
@@ -2192,22 +2325,30 @@ def file_reply_buttons(meta, expanded=False):
     av = (meta.get("mime") or "").startswith(("video/", "audio/"))
     if av:
         rows[0].append(Button.url("▶️ Watch / Stream", stream_link(meta)))
+    # ZIP gets its own full-width row right under Download: preview
+    # inside + link single files is the headline archive feature,
+    # never buried in a crowded secondary row.
+    if is_zip(meta.get("name"), meta.get("mime")) \
+            and cid is not None and mid is not None:
+        rows.append([Button.inline(
+            "📦 Preview inside ZIP", f"zip:p:{cid}:{mid}:0".encode())])
     secondary = []
     if av:
         secondary.append(Button.url("🎬 Watch Page", watch_link(meta)))
-    if is_zip(meta.get("name"), meta.get("mime")) \
-            and cid is not None and mid is not None:
-        secondary.append(Button.inline(
-            "📂 Preview Contents", f"zip:p:{cid}:{mid}:0".encode()))
     if ai_enabled() and is_summarizable(meta) \
             and cid is not None and mid is not None:
         secondary.append(Button.inline(
             "🤖 Summarize", f"ai:sum:{cid}:{mid}".encode()))
     if is_archive(meta.get("name"), meta.get("mime")):
-        # Relevant-only cross-promo: archive -> unzip, one tap, visible.
-        secondary.append(Button.url(
-            "📦 Extract with Unzip",
-            bot_link("src_filelink_archive", UNZIP_BOT_USERNAME)))
+        # Relevant-only cross-promo from the catalog: archive ->
+        # Unzip, one tap, visible (own row for non-ZIP archives,
+        # where there is no Preview row above it).
+        extract = cross_promo_button("unzip", "src_filelink_archive",
+                                     label="Extract with Unzip")
+        if is_zip(meta.get("name"), meta.get("mime")):
+            secondary.append(extract)
+        else:
+            rows.append([extract])
     if cid is not None and mid is not None and not expanded:
         secondary.append(Button.inline(
             "➕ More options", f"opt:more:{cid}:{mid}".encode()))
@@ -2227,6 +2368,17 @@ def file_reply_buttons(meta, expanded=False):
             rows.append([Button.inline(
                 "➖ Less options", f"opt:less:{cid}:{mid}".encode())])
     return rows
+
+def archive_hint_text(meta):
+    """One obvious next-step line under a fresh link for archives:
+    ZIP -> preview inside; other archives -> extract in Unzip."""
+    if is_zip(meta.get("name"), meta.get("mime")):
+        return ("\n📦 **ZIP?** Tap **Preview inside ZIP** 👇\n"
+                "     See inside & link single files")
+    if is_archive(meta.get("name"), meta.get("mime")):
+        return ("\n📦 **Archive?** Tap **Extract with Unzip** 👇\n"
+                f"     Opens @{UNZIP_BOT_USERNAME}")
+    return ""
 
 def watch_page(meta, sig, payload):
     name = html.escape(meta.get("name") or "video")
@@ -3032,7 +3184,7 @@ async def read_range(meta, offset, length):
 # a signed /z/ (download) or /zs/ (stream) link: Range-read the
 # entry's compressed bytes from Telegram and inflate on the fly.
 # Stored (0) and deflated (8) entries only; anything else gets a
-# graceful "use @anonn_unzip_bot" message. Zero storage, like /d/.
+# graceful "use the Unzip bot" message. Zero storage, like /d/.
 ZIP_TAIL_BYTES = 256 * 1024       # EOCD + max comment + zip64 locator
 ZIP_MAX_ENTRIES = 5000            # listing cap (truncation noted)
 ZIP_MAX_CD_BYTES = 16 * 1024 * 1024
@@ -3073,7 +3225,7 @@ def zip_parse_eocd(tail, file_size):
     if pos < 0:
         raise ZipPreviewError(
             "Couldn't read this ZIP's directory — it may be corrupt "
-            "or not a real ZIP. Try @anonn_unzip_bot instead.")
+            f"or not a real ZIP. Try @{UNZIP_BOT_USERNAME} instead.")
     (_sig, _disk, _cd_disk, _entries_disk, entries,
      cd_size, cd_offset, _comment) = struct.unpack_from(
         "<IHHHHIIH", tail, pos)
@@ -3160,11 +3312,11 @@ def zip_entry_supported(entry):
         return False, "That's a folder inside the ZIP."
     if entry.get("flags", 0) & 0x1:
         return False, ("🔐 This entry is password-encrypted — preview "
-                       "can't open it. Use @anonn_unzip_bot.")
+                       f"can't open it. Use @{UNZIP_BOT_USERNAME}.")
     if entry.get("method") not in (0, 8):
         return False, (f"Compression method {entry.get('method')} "
                        "isn't supported by preview (stored/deflate "
-                       "only). Use @anonn_unzip_bot to extract it.")
+                       f"only). Use @{UNZIP_BOT_USERNAME} to extract it.")
     if (entry.get("size") or 0) < 0 or (entry.get("comp") or 0) < 0 \
             or (entry.get("offset") or 0) < 0:
         return False, "That inner file's directory entry is invalid."
@@ -3223,7 +3375,7 @@ async def _zip_fetch_entries_fresh(meta, key, size):
         raise ZipPreviewError(
             "This ZIP has too many entries to preview "
             f"(directory over {human_size(ZIP_MAX_CD_BYTES)}). "
-            "Use @anonn_unzip_bot.")
+            f"Use @{UNZIP_BOT_USERNAME}.")
     cd = await read_range(meta, cd_offset, cd_size) if cd_size else b""
     entries, truncated = zip_parse_central_directory(cd)
     if count > len(entries):
@@ -3399,17 +3551,21 @@ def zip_preview_view(meta, entries, page=0, query="", truncated=False):
     pages = max(1, (len(shown) + ZIP_PAGE_SIZE - 1) // ZIP_PAGE_SIZE)
     page = min(max(0, page), pages - 1)
     total = sum(e["size"] for e in entries if not e["dir"])
-    lines = [f"📂 **Preview — {md_escape(meta.get('name'))}**",
-             "━━━━━━━━━━━━━━━",
-             f"🗂 {len(entries)} entries · 📦 {human_size(total)} "
-             "uncompressed"]
+    lines = [f"📦 **ZIP Preview — {md_escape(meta.get('name'))}**",
+             SEP,
+             f"🗂 {len(entries)} entries",
+             f"📦 {human_size(total)} uncompressed"]
     if truncated:
         lines.append(f"⚠️ Showing first {len(entries)} entries only.")
     if query:
         lines.append(f"🔍 Filter: **{md_escape(query)}** "
                      f"({len(shown)} match(es))")
-    lines.append("Tap a file to get its own download/stream link 👇"
-                 if shown else "No entries match.")
+    if shown:
+        lines += [SEP,
+                  "👆 Tap a file below",
+                  "⬇️ Get its own download / stream link"]
+    else:
+        lines.append("No entries match.")
     buttons = []
     for index, entry in shown[page * ZIP_PAGE_SIZE:
                               (page + 1) * ZIP_PAGE_SIZE]:
@@ -3434,16 +3590,20 @@ def zip_preview_view(meta, entries, page=0, query="", truncated=False):
             "Next ➡️", f"zip:p:{cid}:{mid}:{page + 1}".encode()))
     if nav:
         buttons.append(nav)
-    tools = [Button.inline("🔍 Search", f"zip:s:{cid}:{mid}".encode())]
+    tools = [Button.inline("🔍 Search inside",
+                           f"zip:s:{cid}:{mid}".encode())]
     if query:
         tools.append(Button.inline(
             "✖️ Clear filter", f"zip:x:{cid}:{mid}".encode()))
-    tools.append(Button.url(
-        "📦 Extract all with Unzip",
-        bot_link("src_filelink_zip_preview", UNZIP_BOT_USERNAME)))
     buttons.append(tools)
+    # Extract-everything cross-promo (catalog-driven), own row so
+    # the preview-vs-extract choice is obvious at a glance.
+    buttons.append([cross_promo_button(
+        "unzip", "src_filelink_zip_preview",
+        label="Extract all with Unzip")])
     buttons.append([Button.url("⬇️ Download whole ZIP",
-                               direct_link(meta))])
+                               direct_link(meta)),
+                    back_button()])
     return "\n".join(lines), buttons
 
 def zip_entry_view(meta, entry, index, page=0):
@@ -3452,26 +3612,31 @@ def zip_entry_view(meta, entry, index, page=0):
     method = {0: "stored", 8: "deflate"}.get(
         entry["method"], f"method {entry['method']}")
     lines = [f"📄 **{md_escape(entry['name'])}**",
-             "━━━━━━━━━━━━━━━",
-             f"📦 Size: {human_size(entry['size'])} "
-             f"(compressed {human_size(entry['comp'])}, {method})",
+             SEP,
+             f"📦 Size: {human_size(entry['size'])}",
+             f"🗜 Compressed: {human_size(entry['comp'])} ({method})",
              f"🗂 Inside: {md_escape(meta.get('name'))}"]
     buttons = []
     if ok:
-        lines.append("⚡ Link streams just this file out of the ZIP — "
-                     "no full download, no extraction wait.")
+        lines += [SEP,
+                  "⚡ Streams just this file out of the ZIP",
+                  "🚫 No full download · no extraction wait"]
         buttons.append([
             Button.url("⬇️ Download",
                        zip_inner_link(meta, entry, index)),
             Button.url("▶️ Stream",
                        zip_inner_link(meta, entry, index, stream=True))])
+        buttons.append([cross_promo_button(
+            "unzip", "src_filelink_zip_entry",
+            label="Extract all with Unzip")])
     else:
         lines.append(reason)
-        buttons.append([Button.url(
-            "📦 Extract with Unzip bot",
-            bot_link("src_filelink_zip_entry", UNZIP_BOT_USERNAME))])
+        buttons.append([cross_promo_button(
+            "unzip", "src_filelink_zip_entry",
+            label="Extract with Unzip")])
     buttons.append([Button.inline(
-        "🔙 Contents", f"zip:p:{cid}:{mid}:{page}".encode())])
+        "🔙 Contents", f"zip:p:{cid}:{mid}:{page}".encode()),
+        back_button()])
     return "\n".join(lines), buttons
 
 def _client_ip(handler):
@@ -4286,9 +4451,11 @@ def record_use(event, name, size, meta=None):
             "first": now, "last": now, "first_ts": ts,
         })
         u.update(name=display, username=uname, last=now, last_ts=ts)
+        # A lang-seeded/picker-only record may lack counters yet.
+        u.setdefault("first", now)
         u.setdefault("first_ts", ts)
-        u["files"] += 1
-        u["bytes"] += size
+        u["files"] = u.get("files", 0) + 1
+        u["bytes"] = u.get("bytes", 0) + size
         STORE.setdefault("log", []).append({
             "time": now, "ts": ts, "user": display, "username": uname,
             "user_id": event.sender_id, "file": name, "size": size,
@@ -4360,81 +4527,793 @@ def is_returning(user_id):
     u = STORE.get("users", {}).get(str(user_id))
     return bool(u and (u.get("files") or own_stats(user_id)["links"]))
 
+# ------------------------------------------------------------ i18n
+# Config-driven languages: adding one = ONE line in LANGS plus one
+# STRINGS dict below (missing keys fall back to English, so a new
+# language can ship partial). Persisted per user in the existing
+# STORE["users"][uid]["lang"] field (rides data.json + permanent log).
+LANGS = [("en","🇬🇧","English"),("es","🇪🇸","Español"),("hi","🇮🇳","हिन्दी"),("ar","🇸🇦","العربية"),("ru","🇷🇺","Русский"),("pt","🇧🇷","Português"),("fr","🇫🇷","Français"),("de","🇩🇪","Deutsch"),("tr","🇹🇷","Türkçe"),("id","🇮🇩","Bahasa Indonesia"),("ur","🇵🇰","اردو")]
+LANG_CODES = frozenset(code for code, _flag, _name in LANGS)
+
+# Key strings translated for every language: start/welcome, help
+# headings, main buttons, common errors. Deeper screens fall back
+# to English via tr() until translated.
+STRINGS = {
+ "en": {
+  "request_bot": "💡 Request a Free Bot",
+  "request_bot_prompt": "💡 Got a bot idea? Don't be shy — ask! It's free. I'll try to make it in time, but no guarantee of course.\n✍️ Describe your bot idea in one message",
+  "request_bot_done": "I'll try to make it in time, but no guarantee — it's free 💡",
+  "request_bot_limit": "💡 You already requested a bot today.\n⏳ One request per day — try again tomorrow.",
+  "request_bot_cancelled": "💡 Bot request cancelled.",
+  "language": "Language", "choose_language": "Choose your language",
+  "welcome": "👇 **Send any file now** (≤2 GB)\n⬇️ Direct download + stream link\n▶️ Videos get a watch page\n📦 ZIP? Preview inside & link single files",
+  "welcome_back": "👋 Welcome back!\n🔗 {links} links · ⬇️ {downloads} downloads",
+  "send_file_link": "📤 Send a file — get link", "send_file": "📤 Send a file",
+  "my_links": "🔗 My Links", "help": "❓ Help", "status": "📊 Status",
+  "support": "💬 Support", "back": "🔙 Back",
+  "all_bots": "🧭 All Anonn Bots", "top": "🏆 Top", "share": "📤 Share",
+  "help_title": "❓ **Help — what do you want to do?**",
+  "pick_task": "👇 Pick a task", "family": "🧭 Anonn family 👇",
+  "all_help_topics": "🔙 All help topics",
+  "open_support": "💬 Open support", "online": "🟢 Online",
+  "uptime": "⏱ Uptime: {time}", "no_links": "📭 No links yet",
+  "no_links_hint": "👇 Send me a file — your first\n     link will appear here!",
+  "support_prompt": "✍️ Describe your problem in one message\n🎫 I'll open a ticket for the admins\n↩️ The reply lands right here",
+  "cancel": "✖️ Cancel", "retry": "🔁 Retry",
+  "err_generic": "⚠️ Something failed on my side — please try again.",
+  "err_failed_short": "⚠️ Something failed — try Help/Support.",
+  "err_admin_only": "⛔ Admin only.", "err_blocked": "⛔ Blocked.",
+  "err_private": "⛔ This bot is private.",
+  "err_not_yours": "⛔ Not your file.",
+  "next": "➡️ Next", "skip": "⏭ Skip", "done": "✅ Done",
+  "step": "Step {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Welcome!",
+  "ob1": "1️⃣ Send any file (≤2 GB)", "ob2_title": "2️⃣ Get link",
+  "ob2": "⬇️ Download + ▶️ stream link instantly",
+  "ob3_title": "3️⃣ More",
+  "ob3": "📦 ZIP preview · 🔗 My Links · 🧭 Anonn family",
+  "sendfile_body": "👇 Send or forward any file (≤2 GB)\n⬇️ I'll reply with a download +\n     stream link instantly ⚡\n📦 ZIP? Then tap **Preview inside ZIP**",
+  "topic_getlink": "📤 Get a link", "topic_batch": "📦 Batch many files",
+  "topic_zip": "📦 ZIP preview", "topic_password": "🔐 Password link",
+  "topic_expiry": "⏳ Expiring link",
+  "topic_mylinks": "🔗 My links & revoke",
+  "topic_groups": "👥 Groups & channels",
+  "topic_ai": "🤖 AI summarize & ask", "topic_support": "💬 Support",
+  "topic_terms": "📜 Terms"},
+ "es": {
+  "request_bot": "💡 Pedir un bot gratis",
+  "request_bot_prompt": "💡 ¿Tienes una idea de bot? ¡No seas tímido, pide! Es gratis. Intentaré hacerlo a tiempo, pero sin garantía, por supuesto.\n✍️ Describe tu idea de bot en un mensaje",
+  "request_bot_done": "Intentaré hacerlo a tiempo, pero sin garantía — es gratis 💡",
+  "request_bot_limit": "💡 Ya pediste un bot hoy.\n⏳ Un pedido por día — inténtalo mañana.",
+  "request_bot_cancelled": "💡 Pedido de bot cancelado.",
+  "language": "Idioma", "choose_language": "Elige tu idioma",
+  "welcome": "👇 **Envía cualquier archivo ahora** (≤2 GB)\n⬇️ Enlace directo de descarga + streaming\n▶️ Los vídeos tienen página para verlos\n📦 ¿ZIP? Mira dentro y enlaza archivos sueltos",
+  "welcome_back": "👋 ¡Bienvenido de nuevo!\n🔗 {links} enlaces · ⬇️ {downloads} descargas",
+  "send_file_link": "📤 Enviar un archivo — obtener enlace",
+  "send_file": "📤 Enviar un archivo", "my_links": "🔗 Mis enlaces",
+  "help": "❓ Ayuda", "status": "📊 Estado", "support": "💬 Soporte",
+  "back": "🔙 Atrás", "all_bots": "🧭 Todos los bots Anonn",
+  "top": "🏆 Top", "share": "📤 Compartir",
+  "help_title": "❓ **Ayuda — ¿qué quieres hacer?**",
+  "pick_task": "👇 Elige una tarea", "family": "🧭 Familia Anonn 👇",
+  "all_help_topics": "🔙 Todos los temas de ayuda",
+  "open_support": "💬 Abrir soporte", "online": "🟢 En línea",
+  "uptime": "⏱ Tiempo activo: {time}",
+  "no_links": "📭 Aún no hay enlaces",
+  "no_links_hint": "👇 Envíame un archivo — ¡tu primer\n     enlace aparecerá aquí!",
+  "support_prompt": "✍️ Describe tu problema en un mensaje\n🎫 Abriré un ticket para los admins\n↩️ La respuesta llegará aquí mismo",
+  "cancel": "✖️ Cancelar", "retry": "🔁 Reintentar",
+  "err_generic": "⚠️ Algo falló de mi lado — inténtalo de nuevo.",
+  "err_failed_short": "⚠️ Algo falló — prueba Ayuda/Soporte.",
+  "err_admin_only": "⛔ Solo admins.", "err_blocked": "⛔ Bloqueado.",
+  "err_private": "⛔ Este bot es privado.",
+  "err_not_yours": "⛔ No es tu archivo.",
+  "next": "➡️ Siguiente", "skip": "⏭ Saltar", "done": "✅ Listo",
+  "step": "Paso {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 ¡Bienvenido!",
+  "ob1": "1️⃣ Envía cualquier archivo (≤2 GB)",
+  "ob2_title": "2️⃣ Obtén el enlace",
+  "ob2": "⬇️ Enlace de descarga + ▶️ streaming al instante",
+  "ob3_title": "3️⃣ Más",
+  "ob3": "📦 Vista previa ZIP · 🔗 Mis enlaces · 🧭 Familia Anonn",
+  "sendfile_body": "👇 Envía o reenvía cualquier archivo (≤2 GB)\n⬇️ Responderé con un enlace de\n     descarga + streaming al instante ⚡\n📦 ¿ZIP? Toca **Vista previa del ZIP**",
+  "topic_getlink": "📤 Obtener un enlace",
+  "topic_batch": "📦 Muchos archivos a la vez",
+  "topic_zip": "📦 Vista previa ZIP",
+  "topic_password": "🔐 Enlace con contraseña",
+  "topic_expiry": "⏳ Enlace que caduca",
+  "topic_mylinks": "🔗 Mis enlaces y revocar",
+  "topic_groups": "👥 Grupos y canales",
+  "topic_ai": "🤖 IA: resumir y preguntar",
+  "topic_support": "💬 Soporte", "topic_terms": "📜 Términos"},
+ "hi": {
+  "request_bot": "💡 मुफ़्त बॉट माँगें",
+  "request_bot_prompt": "💡 बॉट का कोई आइडिया है? शर्माएँ नहीं — माँगें! यह मुफ़्त है। मैं समय पर बनाने की कोशिश करूँगा, लेकिन ज़ाहिर है कोई गारंटी नहीं।\n✍️ अपने बॉट का आइडिया एक संदेश में बताएँ",
+  "request_bot_done": "मैं समय पर बनाने की कोशिश करूँगा, लेकिन कोई गारंटी नहीं — यह मुफ़्त है 💡",
+  "request_bot_limit": "💡 आप आज पहले ही एक बॉट माँग चुके हैं।\n⏳ दिन में एक अनुरोध — कल फिर कोशिश करें।",
+  "request_bot_cancelled": "💡 बॉट अनुरोध रद्द किया गया।",
+  "language": "भाषा", "choose_language": "अपनी भाषा चुनें",
+  "welcome": "👇 **अभी कोई फ़ाइल भेजें** (≤2 GB)\n⬇️ सीधा डाउनलोड + स्ट्रीम लिंक\n▶️ वीडियो के लिए वॉच पेज\n📦 ZIP? अंदर देखें और अलग फ़ाइलों के लिंक बनाएँ",
+  "welcome_back": "👋 फिर से स्वागत है!\n🔗 {links} लिंक · ⬇️ {downloads} डाउनलोड",
+  "send_file_link": "📤 फ़ाइल भेजें — लिंक पाएँ",
+  "send_file": "📤 फ़ाइल भेजें", "my_links": "🔗 मेरे लिंक",
+  "help": "❓ मदद", "status": "📊 स्थिति", "support": "💬 सहायता",
+  "back": "🔙 वापस", "all_bots": "🧭 सभी Anonn बॉट",
+  "top": "🏆 टॉप", "share": "📤 साझा करें",
+  "help_title": "❓ **मदद — आप क्या करना चाहते हैं?**",
+  "pick_task": "👇 एक काम चुनें", "family": "🧭 Anonn परिवार 👇",
+  "all_help_topics": "🔙 मदद के सभी विषय",
+  "open_support": "💬 सहायता खोलें", "online": "🟢 ऑनलाइन",
+  "uptime": "⏱ अपटाइम: {time}", "no_links": "📭 अभी कोई लिंक नहीं",
+  "no_links_hint": "👇 मुझे एक फ़ाइल भेजें — आपका पहला\n     लिंक यहाँ दिखेगा!",
+  "support_prompt": "✍️ अपनी समस्या एक संदेश में बताएँ\n🎫 मैं एडमिन के लिए टिकट खोलूँगा\n↩️ जवाब यहीं मिलेगा",
+  "cancel": "✖️ रद्द करें", "retry": "🔁 फिर कोशिश करें",
+  "err_generic": "⚠️ मेरी तरफ से कुछ गड़बड़ हुई — फिर कोशिश करें।",
+  "err_failed_short": "⚠️ कुछ गड़बड़ हुई — मदद/सहायता आज़माएँ।",
+  "err_admin_only": "⛔ केवल एडमिन।", "err_blocked": "⛔ ब्लॉक किया गया।",
+  "err_private": "⛔ यह बॉट प्राइवेट है।",
+  "err_not_yours": "⛔ यह आपकी फ़ाइल नहीं है।",
+  "next": "➡️ आगे", "skip": "⏭ छोड़ें", "done": "✅ हो गया",
+  "step": "चरण {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 स्वागत है!",
+  "ob1": "1️⃣ कोई फ़ाइल भेजें (≤2 GB)", "ob2_title": "2️⃣ लिंक पाएँ",
+  "ob2": "⬇️ डाउनलोड + ▶️ स्ट्रीम लिंक तुरंत",
+  "ob3_title": "3️⃣ और भी",
+  "ob3": "📦 ZIP झलक · 🔗 मेरे लिंक · 🧭 Anonn परिवार",
+  "sendfile_body": "👇 कोई फ़ाइल भेजें या फ़ॉरवर्ड करें (≤2 GB)\n⬇️ मैं तुरंत डाउनलोड +\n     स्ट्रीम लिंक भेजूँगा ⚡\n📦 ZIP? फिर **ZIP के अंदर देखें** दबाएँ",
+  "topic_getlink": "📤 लिंक पाएँ", "topic_batch": "📦 कई फ़ाइलें एक साथ",
+  "topic_zip": "📦 ZIP झलक", "topic_password": "🔐 पासवर्ड लिंक",
+  "topic_expiry": "⏳ समाप्त होने वाला लिंक",
+  "topic_mylinks": "🔗 मेरे लिंक और रद्द करना",
+  "topic_groups": "👥 समूह और चैनल",
+  "topic_ai": "🤖 AI सारांश और सवाल", "topic_support": "💬 सहायता",
+  "topic_terms": "📜 शर्तें"},
+ "ar": {
+  "request_bot": "💡 اطلب بوتًا مجانيًا",
+  "request_bot_prompt": "💡 لديك فكرة بوت؟ لا تخجل — اطلب! إنه مجاني. سأحاول صنعه في الوقت، لكن بلا ضمان بالطبع.\n✍️ صِف فكرة البوت في رسالة واحدة",
+  "request_bot_done": "سأحاول صنعه في الوقت، لكن بلا ضمان — إنه مجاني 💡",
+  "request_bot_limit": "💡 لقد طلبت بوتًا اليوم بالفعل.\n⏳ طلب واحد في اليوم — حاول غدًا.",
+  "request_bot_cancelled": "💡 أُلغي طلب البوت.",
+  "language": "اللغة", "choose_language": "اختر لغتك",
+  "welcome": "👇 **أرسل أي ملف الآن** (≤2 GB)\n⬇️ رابط تحميل مباشر + بث\n▶️ الفيديوهات تحصل على صفحة مشاهدة\n📦 ZIP؟ عاين بالداخل واربط ملفات منفردة",
+  "welcome_back": "👋 مرحبًا بعودتك!\n🔗 {links} روابط · ⬇️ {downloads} تحميلات",
+  "send_file_link": "📤 أرسل ملفًا — احصل على رابط",
+  "send_file": "📤 أرسل ملفًا", "my_links": "🔗 روابطي",
+  "help": "❓ مساعدة", "status": "📊 الحالة", "support": "💬 الدعم",
+  "back": "🔙 رجوع", "all_bots": "🧭 كل بوتات Anonn",
+  "top": "🏆 الأعلى", "share": "📤 مشاركة",
+  "help_title": "❓ **مساعدة — ماذا تريد أن تفعل؟**",
+  "pick_task": "👇 اختر مهمة", "family": "🧭 عائلة Anonn 👇",
+  "all_help_topics": "🔙 كل مواضيع المساعدة",
+  "open_support": "💬 فتح الدعم", "online": "🟢 متصل",
+  "uptime": "⏱ مدة التشغيل: {time}", "no_links": "📭 لا روابط بعد",
+  "no_links_hint": "👇 أرسل لي ملفًا — سيظهر أول\n     رابط لك هنا!",
+  "support_prompt": "✍️ صِف مشكلتك في رسالة واحدة\n🎫 سأفتح تذكرة للمشرفين\n↩️ سيصلك الرد هنا مباشرة",
+  "cancel": "✖️ إلغاء", "retry": "🔁 إعادة المحاولة",
+  "err_generic": "⚠️ حدث خطأ من جهتي — حاول مرة أخرى.",
+  "err_failed_short": "⚠️ حدث خطأ — جرّب المساعدة/الدعم.",
+  "err_admin_only": "⛔ للمشرفين فقط.", "err_blocked": "⛔ محظور.",
+  "err_private": "⛔ هذا البوت خاص.",
+  "err_not_yours": "⛔ ليس ملفك.",
+  "next": "➡️ التالي", "skip": "⏭ تخطي", "done": "✅ تم",
+  "step": "الخطوة {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 مرحبًا!",
+  "ob1": "1️⃣ أرسل أي ملف (≤2 GB)", "ob2_title": "2️⃣ احصل على الرابط",
+  "ob2": "⬇️ رابط تحميل + ▶️ بث فورًا",
+  "ob3_title": "3️⃣ المزيد",
+  "ob3": "📦 معاينة ZIP · 🔗 روابطي · 🧭 عائلة Anonn",
+  "sendfile_body": "👇 أرسل أو حوّل أي ملف (≤2 GB)\n⬇️ سأرد برابط تحميل +\n     بث فورًا ⚡\n📦 ZIP؟ اضغط **معاينة داخل ZIP**",
+  "topic_getlink": "📤 الحصول على رابط",
+  "topic_batch": "📦 ملفات كثيرة دفعة واحدة",
+  "topic_zip": "📦 معاينة ZIP", "topic_password": "🔐 رابط بكلمة مرور",
+  "topic_expiry": "⏳ رابط منتهي الصلاحية",
+  "topic_mylinks": "🔗 روابطي والإلغاء",
+  "topic_groups": "👥 المجموعات والقنوات",
+  "topic_ai": "🤖 الذكاء الاصطناعي: تلخيص وسؤال",
+  "topic_support": "💬 الدعم", "topic_terms": "📜 الشروط"},
+ "ru": {
+  "request_bot": "💡 Запросить бесплатного бота",
+  "request_bot_prompt": "💡 Есть идея бота? Не стесняйтесь — просите! Это бесплатно. Постараюсь сделать вовремя, но, конечно, без гарантии.\n✍️ Опишите идею бота одним сообщением",
+  "request_bot_done": "Постараюсь сделать вовремя, но без гарантии — это бесплатно 💡",
+  "request_bot_limit": "💡 Вы уже запрашивали бота сегодня.\n⏳ Один запрос в день — попробуйте завтра.",
+  "request_bot_cancelled": "💡 Запрос бота отменён.",
+  "language": "Язык", "choose_language": "Выберите язык",
+  "welcome": "👇 **Отправьте любой файл** (≤2 ГБ)\n⬇️ Прямая ссылка для скачивания + стрима\n▶️ Для видео — страница просмотра\n📦 ZIP? Загляните внутрь и ссылайтесь на отдельные файлы",
+  "welcome_back": "👋 С возвращением!\n🔗 {links} ссылок · ⬇️ {downloads} скачиваний",
+  "send_file_link": "📤 Отправить файл — получить ссылку",
+  "send_file": "📤 Отправить файл", "my_links": "🔗 Мои ссылки",
+  "help": "❓ Помощь", "status": "📊 Статус", "support": "💬 Поддержка",
+  "back": "🔙 Назад", "all_bots": "🧭 Все боты Anonn",
+  "top": "🏆 Топ", "share": "📤 Поделиться",
+  "help_title": "❓ **Помощь — что вы хотите сделать?**",
+  "pick_task": "👇 Выберите задачу", "family": "🧭 Семья Anonn 👇",
+  "all_help_topics": "🔙 Все темы помощи",
+  "open_support": "💬 Открыть поддержку", "online": "🟢 Онлайн",
+  "uptime": "⏱ Время работы: {time}", "no_links": "📭 Ссылок пока нет",
+  "no_links_hint": "👇 Отправьте мне файл — первая\n     ссылка появится здесь!",
+  "support_prompt": "✍️ Опишите проблему одним сообщением\n🎫 Я открою тикет для админов\n↩️ Ответ придёт прямо сюда",
+  "cancel": "✖️ Отмена", "retry": "🔁 Повторить",
+  "err_generic": "⚠️ Что-то пошло не так с моей стороны — попробуйте ещё раз.",
+  "err_failed_short": "⚠️ Что-то пошло не так — попробуйте Помощь/Поддержку.",
+  "err_admin_only": "⛔ Только для админов.",
+  "err_blocked": "⛔ Заблокировано.",
+  "err_private": "⛔ Этот бот приватный.",
+  "err_not_yours": "⛔ Это не ваш файл.",
+  "next": "➡️ Далее", "skip": "⏭ Пропустить", "done": "✅ Готово",
+  "step": "Шаг {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Добро пожаловать!",
+  "ob1": "1️⃣ Отправьте любой файл (≤2 ГБ)",
+  "ob2_title": "2️⃣ Получите ссылку",
+  "ob2": "⬇️ Ссылка для скачивания + ▶️ стрима сразу",
+  "ob3_title": "3️⃣ Ещё",
+  "ob3": "📦 Просмотр ZIP · 🔗 Мои ссылки · 🧭 Семья Anonn",
+  "sendfile_body": "👇 Отправьте или перешлите любой файл (≤2 ГБ)\n⬇️ Я сразу отвечу ссылкой для\n     скачивания + стрима ⚡\n📦 ZIP? Нажмите **Просмотр внутри ZIP**",
+  "topic_getlink": "📤 Получить ссылку",
+  "topic_batch": "📦 Много файлов сразу",
+  "topic_zip": "📦 Просмотр ZIP", "topic_password": "🔐 Ссылка с паролем",
+  "topic_expiry": "⏳ Истекающая ссылка",
+  "topic_mylinks": "🔗 Мои ссылки и отзыв",
+  "topic_groups": "👥 Группы и каналы",
+  "topic_ai": "🤖 ИИ: кратко и спросить",
+  "topic_support": "💬 Поддержка", "topic_terms": "📜 Условия"},
+ "pt": {
+  "request_bot": "💡 Pedir um bot grátis",
+  "request_bot_prompt": "💡 Tem uma ideia de bot? Não seja tímido — peça! É grátis. Vou tentar fazer a tempo, mas sem garantia, claro.\n✍️ Descreva sua ideia de bot em uma mensagem",
+  "request_bot_done": "Vou tentar fazer a tempo, mas sem garantia — é grátis 💡",
+  "request_bot_limit": "💡 Você já pediu um bot hoje.\n⏳ Um pedido por dia — tente amanhã.",
+  "request_bot_cancelled": "💡 Pedido de bot cancelado.",
+  "language": "Idioma", "choose_language": "Escolha seu idioma",
+  "welcome": "👇 **Envie qualquer arquivo agora** (≤2 GB)\n⬇️ Link direto de download + streaming\n▶️ Vídeos ganham página para assistir\n📦 ZIP? Veja por dentro e link arquivos avulsos",
+  "welcome_back": "👋 Bem-vindo de volta!\n🔗 {links} links · ⬇️ {downloads} downloads",
+  "send_file_link": "📤 Enviar um arquivo — pegar link",
+  "send_file": "📤 Enviar um arquivo", "my_links": "🔗 Meus links",
+  "help": "❓ Ajuda", "status": "📊 Status", "support": "💬 Suporte",
+  "back": "🔙 Voltar", "all_bots": "🧭 Todos os bots Anonn",
+  "top": "🏆 Top", "share": "📤 Compartilhar",
+  "help_title": "❓ **Ajuda — o que você quer fazer?**",
+  "pick_task": "👇 Escolha uma tarefa", "family": "🧭 Família Anonn 👇",
+  "all_help_topics": "🔙 Todos os tópicos de ajuda",
+  "open_support": "💬 Abrir suporte", "online": "🟢 Online",
+  "uptime": "⏱ Tempo ativo: {time}", "no_links": "📭 Nenhum link ainda",
+  "no_links_hint": "👇 Envie-me um arquivo — seu primeiro\n     link aparecerá aqui!",
+  "support_prompt": "✍️ Descreva seu problema em uma mensagem\n🎫 Abrirei um ticket para os admins\n↩️ A resposta chega aqui mesmo",
+  "cancel": "✖️ Cancelar", "retry": "🔁 Tentar de novo",
+  "err_generic": "⚠️ Algo falhou do meu lado — tente de novo.",
+  "err_failed_short": "⚠️ Algo falhou — tente Ajuda/Suporte.",
+  "err_admin_only": "⛔ Só admins.", "err_blocked": "⛔ Bloqueado.",
+  "err_private": "⛔ Este bot é privado.",
+  "err_not_yours": "⛔ Não é seu arquivo.",
+  "next": "➡️ Próximo", "skip": "⏭ Pular", "done": "✅ Pronto",
+  "step": "Passo {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Bem-vindo!",
+  "ob1": "1️⃣ Envie qualquer arquivo (≤2 GB)",
+  "ob2_title": "2️⃣ Pegue o link",
+  "ob2": "⬇️ Link de download + ▶️ streaming na hora",
+  "ob3_title": "3️⃣ Mais",
+  "ob3": "📦 Prévia ZIP · 🔗 Meus links · 🧭 Família Anonn",
+  "sendfile_body": "👇 Envie ou encaminhe qualquer arquivo (≤2 GB)\n⬇️ Respondo com link de download +\n     streaming na hora ⚡\n📦 ZIP? Toque em **Prévia dentro do ZIP**",
+  "topic_getlink": "📤 Pegar um link",
+  "topic_batch": "📦 Muitos arquivos de uma vez",
+  "topic_zip": "📦 Prévia ZIP", "topic_password": "🔐 Link com senha",
+  "topic_expiry": "⏳ Link que expira",
+  "topic_mylinks": "🔗 Meus links e revogar",
+  "topic_groups": "👥 Grupos e canais",
+  "topic_ai": "🤖 IA: resumir e perguntar",
+  "topic_support": "💬 Suporte", "topic_terms": "📜 Termos"},
+ "fr": {
+  "request_bot": "💡 Demander un bot gratuit",
+  "request_bot_prompt": "💡 Une idée de bot ? Ne soyez pas timide — demandez ! C'est gratuit. J'essaierai de le faire à temps, mais sans garantie, bien sûr.\n✍️ Décrivez votre idée de bot en un message",
+  "request_bot_done": "J'essaierai de le faire à temps, mais sans garantie — c'est gratuit 💡",
+  "request_bot_limit": "💡 Vous avez déjà demandé un bot aujourd'hui.\n⏳ Une demande par jour — réessayez demain.",
+  "request_bot_cancelled": "💡 Demande de bot annulée.",
+  "language": "Langue", "choose_language": "Choisissez votre langue",
+  "welcome": "👇 **Envoyez n'importe quel fichier** (≤2 Go)\n⬇️ Lien direct de téléchargement + streaming\n▶️ Les vidéos ont une page de lecture\n📦 ZIP ? Aperçu à l'intérieur, liens par fichier",
+  "welcome_back": "👋 Bon retour !\n🔗 {links} liens · ⬇️ {downloads} téléchargements",
+  "send_file_link": "📤 Envoyer un fichier — obtenir le lien",
+  "send_file": "📤 Envoyer un fichier", "my_links": "🔗 Mes liens",
+  "help": "❓ Aide", "status": "📊 Statut", "support": "💬 Support",
+  "back": "🔙 Retour", "all_bots": "🧭 Tous les bots Anonn",
+  "top": "🏆 Top", "share": "📤 Partager",
+  "help_title": "❓ **Aide — que voulez-vous faire ?**",
+  "pick_task": "👇 Choisissez une tâche",
+  "family": "🧭 Famille Anonn 👇",
+  "all_help_topics": "🔙 Tous les sujets d'aide",
+  "open_support": "💬 Ouvrir le support", "online": "🟢 En ligne",
+  "uptime": "⏱ Temps de fonctionnement : {time}",
+  "no_links": "📭 Aucun lien pour l'instant",
+  "no_links_hint": "👇 Envoyez-moi un fichier — votre premier\n     lien apparaîtra ici !",
+  "support_prompt": "✍️ Décrivez votre problème en un message\n🎫 J'ouvrirai un ticket pour les admins\n↩️ La réponse arrivera ici même",
+  "cancel": "✖️ Annuler", "retry": "🔁 Réessayer",
+  "err_generic": "⚠️ Quelque chose a échoué de mon côté — réessayez.",
+  "err_failed_short": "⚠️ Échec — essayez Aide/Support.",
+  "err_admin_only": "⛔ Admins uniquement.",
+  "err_blocked": "⛔ Bloqué.", "err_private": "⛔ Ce bot est privé.",
+  "err_not_yours": "⛔ Ce n'est pas votre fichier.",
+  "next": "➡️ Suivant", "skip": "⏭ Passer", "done": "✅ Terminé",
+  "step": "Étape {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Bienvenue !",
+  "ob1": "1️⃣ Envoyez n'importe quel fichier (≤2 Go)",
+  "ob2_title": "2️⃣ Obtenez le lien",
+  "ob2": "⬇️ Lien de téléchargement + ▶️ streaming instantané",
+  "ob3_title": "3️⃣ Plus",
+  "ob3": "📦 Aperçu ZIP · 🔗 Mes liens · 🧭 Famille Anonn",
+  "sendfile_body": "👇 Envoyez ou transférez un fichier (≤2 Go)\n⬇️ Je réponds avec un lien de\n     téléchargement + streaming ⚡\n📦 ZIP ? Touchez **Aperçu dans le ZIP**",
+  "topic_getlink": "📤 Obtenir un lien",
+  "topic_batch": "📦 Plusieurs fichiers à la fois",
+  "topic_zip": "📦 Aperçu ZIP", "topic_password": "🔐 Lien avec mot de passe",
+  "topic_expiry": "⏳ Lien qui expire",
+  "topic_mylinks": "🔗 Mes liens et révoquer",
+  "topic_groups": "👥 Groupes et canaux",
+  "topic_ai": "🤖 IA : résumer et demander",
+  "topic_support": "💬 Support", "topic_terms": "📜 Conditions"},
+ "de": {
+  "request_bot": "💡 Kostenlosen Bot anfragen",
+  "request_bot_prompt": "💡 Hast du eine Bot-Idee? Sei nicht schüchtern — frag einfach! Es ist kostenlos. Ich versuche, ihn rechtzeitig zu machen, aber natürlich ohne Garantie.\n✍️ Beschreibe deine Bot-Idee in einer Nachricht",
+  "request_bot_done": "Ich versuche, ihn rechtzeitig zu machen, aber ohne Garantie — er ist kostenlos 💡",
+  "request_bot_limit": "💡 Du hast heute schon einen Bot angefragt.\n⏳ Eine Anfrage pro Tag — versuch es morgen wieder.",
+  "request_bot_cancelled": "💡 Bot-Anfrage abgebrochen.",
+  "language": "Sprache", "choose_language": "Wähle deine Sprache",
+  "welcome": "👇 **Sende jetzt eine Datei** (≤2 GB)\n⬇️ Direkter Download- + Stream-Link\n▶️ Videos bekommen eine Watch-Seite\n📦 ZIP? Hineinschauen & einzelne Dateien verlinken",
+  "welcome_back": "👋 Willkommen zurück!\n🔗 {links} Links · ⬇️ {downloads} Downloads",
+  "send_file_link": "📤 Datei senden — Link erhalten",
+  "send_file": "📤 Datei senden", "my_links": "🔗 Meine Links",
+  "help": "❓ Hilfe", "status": "📊 Status", "support": "💬 Support",
+  "back": "🔙 Zurück", "all_bots": "🧭 Alle Anonn-Bots",
+  "top": "🏆 Top", "share": "📤 Teilen",
+  "help_title": "❓ **Hilfe — was möchtest du tun?**",
+  "pick_task": "👇 Wähle eine Aufgabe", "family": "🧭 Anonn-Familie 👇",
+  "all_help_topics": "🔙 Alle Hilfethemen",
+  "open_support": "💬 Support öffnen", "online": "🟢 Online",
+  "uptime": "⏱ Laufzeit: {time}", "no_links": "📭 Noch keine Links",
+  "no_links_hint": "👇 Sende mir eine Datei — dein erster\n     Link erscheint hier!",
+  "support_prompt": "✍️ Beschreibe dein Problem in einer Nachricht\n🎫 Ich öffne ein Ticket für die Admins\n↩️ Die Antwort kommt direkt hierher",
+  "cancel": "✖️ Abbrechen", "retry": "🔁 Erneut versuchen",
+  "err_generic": "⚠️ Bei mir ist etwas fehlgeschlagen — versuch es erneut.",
+  "err_failed_short": "⚠️ Fehlgeschlagen — Hilfe/Support versuchen.",
+  "err_admin_only": "⛔ Nur Admins.", "err_blocked": "⛔ Blockiert.",
+  "err_private": "⛔ Dieser Bot ist privat.",
+  "err_not_yours": "⛔ Nicht deine Datei.",
+  "next": "➡️ Weiter", "skip": "⏭ Überspringen", "done": "✅ Fertig",
+  "step": "Schritt {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Willkommen!",
+  "ob1": "1️⃣ Sende eine Datei (≤2 GB)", "ob2_title": "2️⃣ Link erhalten",
+  "ob2": "⬇️ Download- + ▶️ Stream-Link sofort",
+  "ob3_title": "3️⃣ Mehr",
+  "ob3": "📦 ZIP-Vorschau · 🔗 Meine Links · 🧭 Anonn-Familie",
+  "sendfile_body": "👇 Sende oder leite eine Datei weiter (≤2 GB)\n⬇️ Ich antworte sofort mit Download- +\n     Stream-Link ⚡\n📦 ZIP? Tippe auf **In ZIP hineinschauen**",
+  "topic_getlink": "📤 Link erhalten",
+  "topic_batch": "📦 Viele Dateien auf einmal",
+  "topic_zip": "📦 ZIP-Vorschau", "topic_password": "🔐 Passwort-Link",
+  "topic_expiry": "⏳ Ablaufender Link",
+  "topic_mylinks": "🔗 Meine Links & widerrufen",
+  "topic_groups": "👥 Gruppen & Kanäle",
+  "topic_ai": "🤖 KI: zusammenfassen & fragen",
+  "topic_support": "💬 Support", "topic_terms": "📜 Bedingungen"},
+ "tr": {
+  "request_bot": "💡 Ücretsiz Bot İste",
+  "request_bot_prompt": "💡 Bir bot fikrin mi var? Çekinme — iste! Ücretsiz. Zamanında yapmaya çalışacağım, ama elbette garanti yok.\n✍️ Bot fikrini tek mesajda anlat",
+  "request_bot_done": "Zamanında yapmaya çalışacağım, ama garanti yok — ücretsiz 💡",
+  "request_bot_limit": "💡 Bugün zaten bir bot istedin.\n⏳ Günde bir istek — yarın tekrar dene.",
+  "request_bot_cancelled": "💡 Bot isteği iptal edildi.",
+  "language": "Dil", "choose_language": "Dilini seç",
+  "welcome": "👇 **Şimdi bir dosya gönder** (≤2 GB)\n⬇️ Doğrudan indirme + yayın bağlantısı\n▶️ Videolara izleme sayfası\n📦 ZIP? İçine bak, tek tek dosya bağlantısı al",
+  "welcome_back": "👋 Tekrar hoş geldin!\n🔗 {links} bağlantı · ⬇️ {downloads} indirme",
+  "send_file_link": "📤 Dosya gönder — bağlantı al",
+  "send_file": "📤 Dosya gönder", "my_links": "🔗 Bağlantılarım",
+  "help": "❓ Yardım", "status": "📊 Durum", "support": "💬 Destek",
+  "back": "🔙 Geri", "all_bots": "🧭 Tüm Anonn Botları",
+  "top": "🏆 En İyi", "share": "📤 Paylaş",
+  "help_title": "❓ **Yardım — ne yapmak istersin?**",
+  "pick_task": "👇 Bir görev seç", "family": "🧭 Anonn ailesi 👇",
+  "all_help_topics": "🔙 Tüm yardım konuları",
+  "open_support": "💬 Desteği aç", "online": "🟢 Çevrimiçi",
+  "uptime": "⏱ Çalışma süresi: {time}",
+  "no_links": "📭 Henüz bağlantı yok",
+  "no_links_hint": "👇 Bana bir dosya gönder — ilk\n     bağlantın burada görünecek!",
+  "support_prompt": "✍️ Sorununu tek mesajda anlat\n🎫 Yöneticiler için bir talep açacağım\n↩️ Cevap tam buraya gelecek",
+  "cancel": "✖️ İptal", "retry": "🔁 Tekrar dene",
+  "err_generic": "⚠️ Benim tarafımda bir şeyler ters gitti — tekrar dene.",
+  "err_failed_short": "⚠️ Bir şeyler ters gitti — Yardım/Destek'i dene.",
+  "err_admin_only": "⛔ Yalnızca yöneticiler.",
+  "err_blocked": "⛔ Engellendi.", "err_private": "⛔ Bu bot özel.",
+  "err_not_yours": "⛔ Dosyan değil.",
+  "next": "➡️ İleri", "skip": "⏭ Atla", "done": "✅ Bitti",
+  "step": "Adım {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Hoş geldin!",
+  "ob1": "1️⃣ Bir dosya gönder (≤2 GB)",
+  "ob2_title": "2️⃣ Bağlantıyı al",
+  "ob2": "⬇️ İndirme + ▶️ yayın bağlantısı anında",
+  "ob3_title": "3️⃣ Daha fazlası",
+  "ob3": "📦 ZIP önizleme · 🔗 Bağlantılarım · 🧭 Anonn ailesi",
+  "sendfile_body": "👇 Bir dosya gönder veya ilet (≤2 GB)\n⬇️ Anında indirme +\n     yayın bağlantısıyla cevap vereceğim ⚡\n📦 ZIP? **ZIP içine bak**'a dokun",
+  "topic_getlink": "📤 Bağlantı al",
+  "topic_batch": "📦 Birçok dosya birden",
+  "topic_zip": "📦 ZIP önizleme", "topic_password": "🔐 Parolalı bağlantı",
+  "topic_expiry": "⏳ Süresi dolan bağlantı",
+  "topic_mylinks": "🔗 Bağlantılarım ve iptal",
+  "topic_groups": "👥 Gruplar ve kanallar",
+  "topic_ai": "🤖 Yapay zekâ: özetle ve sor",
+  "topic_support": "💬 Destek", "topic_terms": "📜 Şartlar"},
+ "id": {
+  "request_bot": "💡 Minta Bot Gratis",
+  "request_bot_prompt": "💡 Punya ide bot? Jangan malu — minta saja! Gratis. Saya akan coba membuatnya tepat waktu, tapi tentu tanpa jaminan.\n✍️ Jelaskan ide botmu dalam satu pesan",
+  "request_bot_done": "Saya akan coba membuatnya tepat waktu, tapi tanpa jaminan — ini gratis 💡",
+  "request_bot_limit": "💡 Kamu sudah meminta bot hari ini.\n⏳ Satu permintaan per hari — coba lagi besok.",
+  "request_bot_cancelled": "💡 Permintaan bot dibatalkan.",
+  "language": "Bahasa", "choose_language": "Pilih bahasamu",
+  "welcome": "👇 **Kirim file apa saja sekarang** (≤2 GB)\n⬇️ Link unduh langsung + streaming\n▶️ Video dapat halaman tonton\n📦 ZIP? Lihat isinya & link file satuan",
+  "welcome_back": "👋 Selamat datang kembali!\n🔗 {links} link · ⬇️ {downloads} unduhan",
+  "send_file_link": "📤 Kirim file — dapat link",
+  "send_file": "📤 Kirim file", "my_links": "🔗 Link Saya",
+  "help": "❓ Bantuan", "status": "📊 Status", "support": "💬 Dukungan",
+  "back": "🔙 Kembali", "all_bots": "🧭 Semua Bot Anonn",
+  "top": "🏆 Teratas", "share": "📤 Bagikan",
+  "help_title": "❓ **Bantuan — mau melakukan apa?**",
+  "pick_task": "👇 Pilih tugas", "family": "🧭 Keluarga Anonn 👇",
+  "all_help_topics": "🔙 Semua topik bantuan",
+  "open_support": "💬 Buka dukungan", "online": "🟢 Online",
+  "uptime": "⏱ Waktu aktif: {time}", "no_links": "📭 Belum ada link",
+  "no_links_hint": "👇 Kirim file ke saya — link\n     pertamamu akan muncul di sini!",
+  "support_prompt": "✍️ Jelaskan masalahmu dalam satu pesan\n🎫 Saya buka tiket untuk admin\n↩️ Balasannya datang ke sini",
+  "cancel": "✖️ Batal", "retry": "🔁 Coba lagi",
+  "err_generic": "⚠️ Ada yang gagal di pihak saya — coba lagi.",
+  "err_failed_short": "⚠️ Gagal — coba Bantuan/Dukungan.",
+  "err_admin_only": "⛔ Khusus admin.", "err_blocked": "⛔ Diblokir.",
+  "err_private": "⛔ Bot ini privat.",
+  "err_not_yours": "⛔ Bukan filemu.",
+  "next": "➡️ Berikutnya", "skip": "⏭ Lewati", "done": "✅ Selesai",
+  "step": "Langkah {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 Selamat datang!",
+  "ob1": "1️⃣ Kirim file apa saja (≤2 GB)",
+  "ob2_title": "2️⃣ Dapatkan link",
+  "ob2": "⬇️ Link unduh + ▶️ streaming seketika",
+  "ob3_title": "3️⃣ Lainnya",
+  "ob3": "📦 Pratinjau ZIP · 🔗 Link Saya · 🧭 Keluarga Anonn",
+  "sendfile_body": "👇 Kirim atau teruskan file apa saja (≤2 GB)\n⬇️ Saya balas dengan link unduh +\n     streaming seketika ⚡\n📦 ZIP? Ketuk **Lihat isi ZIP**",
+  "topic_getlink": "📤 Dapatkan link",
+  "topic_batch": "📦 Banyak file sekaligus",
+  "topic_zip": "📦 Pratinjau ZIP", "topic_password": "🔐 Link kata sandi",
+  "topic_expiry": "⏳ Link kedaluwarsa",
+  "topic_mylinks": "🔗 Link saya & cabut",
+  "topic_groups": "👥 Grup & saluran",
+  "topic_ai": "🤖 AI: ringkas & tanya",
+  "topic_support": "💬 Dukungan", "topic_terms": "📜 Ketentuan"},
+ "ur": {
+  "request_bot": "💡 مفت بوٹ کی درخواست کریں",
+  "request_bot_prompt": "💡 بوٹ کا کوئی آئیڈیا ہے؟ شرمائیں نہیں — مانگیں! یہ مفت ہے۔ میں وقت پر بنانے کی کوشش کروں گا، لیکن ظاہر ہے کوئی ضمانت نہیں۔\n✍️ اپنے بوٹ کا آئیڈیا ایک پیغام میں بتائیں",
+  "request_bot_done": "میں وقت پر بنانے کی کوشش کروں گا، لیکن کوئی ضمانت نہیں — یہ مفت ہے 💡",
+  "request_bot_limit": "💡 آپ آج پہلے ہی ایک بوٹ کی درخواست کر چکے ہیں۔\n⏳ دن میں ایک درخواست — کل دوبارہ کوشش کریں۔",
+  "request_bot_cancelled": "💡 بوٹ کی درخواست منسوخ کر دی گئی۔",
+  "language": "زبان", "choose_language": "اپنی زبان چنیں",
+  "welcome": "👇 کوئی فائل بھیجیں (≤2 GB)\n⬇️ ڈاؤن لوڈ + اسٹریم لنک فوراً\n📦 ZIP؟ اندر دیکھیں بٹن دبائیں",
+  "welcome_back": "👋 واپسی پر خوش آمدید!\n🔗 {links} لنکس · ⬇️ {downloads} ڈاؤن لوڈز",
+  "send_file_link": "📤 فائل بھیجیں — لنک لیں",
+  "send_file": "📤 فائل بھیجیں", "my_links": "🔗 میرے لنکس",
+  "help": "❓ مدد", "status": "📊 حالت", "support": "💬 سپورٹ",
+  "back": "🔙 واپس", "all_bots": "🧭 تمام Anonn بوٹس",
+  "top": "🏆 ٹاپ", "share": "📤 شیئر کریں",
+  "help_title": "❓ **مدد — آپ کیا کرنا چاہتے ہیں؟**",
+  "pick_task": "👇 کوئی کام چنیں", "family": "🧭 Anonn خاندان 👇",
+  "all_help_topics": "🔙 مدد کے تمام موضوعات",
+  "open_support": "💬 سپورٹ کھولیں", "online": "🟢 آن لائن",
+  "uptime": "⏱ اپ ٹائم: {time}", "no_links": "📭 ابھی کوئی لنک نہیں",
+  "no_links_hint": "👇 مجھے ایک فائل بھیجیں — آپ کا پہلا\n     لنک یہاں آئے گا!",
+  "support_prompt": "✍️ اپنا مسئلہ ایک پیغام میں بتائیں\n🎫 میں ایڈمنز کے لیے ٹکٹ کھولوں گا\n↩️ جواب یہیں آئے گا",
+  "cancel": "✖️ منسوخ کریں", "retry": "🔁 دوبارہ کوشش کریں",
+  "err_generic": "⚠️ میری طرف سے کچھ خراب ہوا — دوبارہ کوشش کریں۔",
+  "err_failed_short": "⚠️ کچھ خراب ہوا — مدد/سپورٹ آزمائیں۔",
+  "err_admin_only": "⛔ صرف ایڈمن۔", "err_blocked": "⛔ بلاک کر دیا گیا۔",
+  "err_private": "⛔ یہ بوٹ پرائیویٹ ہے۔",
+  "err_not_yours": "⛔ یہ آپ کی فائل نہیں ہے۔",
+  "next": "➡️ اگلا", "skip": "⏭ چھوڑیں", "done": "✅ ہو گیا",
+  "step": "مرحلہ {step}/3",
+  "ob1_title": "🔗 Anonn File Link ⚡ 👋 خوش آمدید!",
+  "ob1": "1️⃣ کوئی فائل بھیجیں (≤2 GB)", "ob2_title": "2️⃣ لنک لیں",
+  "ob2": "⬇️ ڈاؤن لوڈ + ▶️ اسٹریم لنک فوراً",
+  "ob3_title": "3️⃣ مزید",
+  "ob3": "📦 ZIP پیش نظارہ · 🔗 میرے لنکس",
+  "sendfile_body": "👇 کوئی فائل بھیجیں یا فارورڈ کریں (≤2 GB)\n⬇️ میں فوراً ڈاؤن لوڈ +\n     اسٹریم لنک بھیجوں گا ⚡\n📦 ZIP؟ پھر **ZIP کے اندر دیکھیں** دبائیں",
+  "topic_getlink": "📤 لنک لیں", "topic_batch": "📦 کئی فائلیں ایک ساتھ",
+  "topic_zip": "📦 ZIP پیش نظارہ", "topic_password": "🔐 پاس ورڈ لنک",
+  "topic_expiry": "⏳ ختم ہونے والا لنک",
+  "topic_mylinks": "🔗 میرے لنکس اور منسوخی",
+  "topic_groups": "👥 گروپس اور چینلز",
+  "topic_ai": "🤖 AI خلاصہ اور سوال", "topic_support": "💬 سپورٹ",
+  "topic_terms": "📜 شرائط"},
+}
+
+def _norm_lang(lang):
+    """Known code or English: unknown/garbage never breaks a screen."""
+    return lang if lang in LANG_CODES else "en"
+
+def lang_of(uid):
+    users = STORE.get("users", {})
+    user = users.get(str(uid), {}) if isinstance(users, dict) else {}
+    return _norm_lang(user.get("lang") if isinstance(user, dict)
+                      else None)
+
+def set_lang(uid, lang):
+    """Manual picker choice: always wins and persists (data.json +
+    permanent log via sync); auto-detection never overwrites it."""
+    lang = _norm_lang(lang)
+    with _lock:
+        users = STORE.setdefault("users", {})
+        u = users.get(str(uid))
+        if not isinstance(u, dict):
+            u = users[str(uid)] = {}
+        u["lang"] = lang
+        save_store(STORE)
+    sync_log_async()
+    return lang
+
+def lang_from_telegram_code(code):
+    """Telegram language_code -> supported base code: es-MX -> es,
+    pt-BR -> pt, en-US -> en; unsupported/missing/garbage -> en."""
+    if not isinstance(code, str):
+        return "en"
+    base = code.strip().lower().replace("_", "-").split("-", 1)[0]
+    return base if base in LANG_CODES else "en"
+
+def _stored_lang(uid):
+    """Persisted valid lang for uid, or None if never set/invalid."""
+    users = STORE.get("users", {})
+    user = users.get(str(uid)) if isinstance(users, dict) else None
+    lang = user.get("lang") if isinstance(user, dict) else None
+    return lang if lang in LANG_CODES else None
+
+def _set_lang_if_missing(uid, lang):
+    """Seed lang only if still unset, rechecked under the lock so a
+    manual pick racing detection is never overwritten. Persists
+    like set_lang: data.json + permanent-log sync."""
+    lang = _norm_lang(lang)
+    with _lock:
+        stored = _stored_lang(uid)
+        if stored is not None:
+            return stored
+        users = STORE.setdefault("users", {})
+        u = users.get(str(uid))
+        if not isinstance(u, dict):
+            u = users[str(uid)] = {}
+        u["lang"] = lang
+        save_store(STORE)
+    sync_log_async()
+    return lang
+
+# uid -> ts of last detection attempt that found no Telegram code.
+# Only those users are cached: a stored lang short-circuits before
+# any sender fetch, so get_sender runs at most once per new user
+# (plus one retry/hour if Telegram gave us no code at all).
+_lang_seed_attempted = {}
+_LANG_SEED_RETRY_SECONDS = 3600
+
+def _sender_lang_code(sender):
+    """lang_code off a Telethon sender entity (language_code alias
+    and plain dicts tolerated); None when absent/blank."""
+    if isinstance(sender, dict):
+        code = sender.get("lang_code") or sender.get("language_code")
+    else:
+        code = getattr(sender, "lang_code", None) \
+            or getattr(sender, "language_code", None)
+    return code.strip() if isinstance(code, str) and code.strip() \
+        else None
+
+async def ensure_default_lang(event):
+    """First-contact default: seed the user's language from their
+    Telegram language_code (sender entity lang_code) when they have
+    no stored lang yet, before the handler renders anything. A
+    stored/manual lang is never touched and costs no get_sender
+    call. No code from Telegram -> leave unset (English renders
+    meanwhile, picker still works) and cache the attempt so the
+    sender is not refetched on every message. Returns the
+    stored/seeded lang, or None if still unset."""
+    uid = getattr(event, "sender_id", None)
+    if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
+        return None  # channel/anonymous posts are not a user
+    stored = _stored_lang(uid)
+    if stored is not None:
+        return stored
+    now = time.time()
+    attempted = _lang_seed_attempted.get(uid)
+    if attempted is not None \
+            and now - attempted < _LANG_SEED_RETRY_SECONDS:
+        return None
+    code = _sender_lang_code(getattr(event, "sender", None))
+    if code is None:
+        get_sender = getattr(event, "get_sender", None)
+        if not callable(get_sender):
+            return None  # nothing to fetch from; cheap to retry
+        try:
+            sender = await get_sender()
+        except Exception:
+            return None  # transient: retry on a later message
+        code = _sender_lang_code(sender)
+        if code is None and sender is None:
+            return None
+    if code is None:
+        if len(_lang_seed_attempted) > 10000:
+            _lang_seed_attempted.clear()
+        _lang_seed_attempted[uid] = now
+        return None
+    _lang_seed_attempted.pop(uid, None)
+    return _set_lang_if_missing(uid, lang_from_telegram_code(code))
+
+def tr(lang, key, **fmt):
+    """Translate `key` for language code `lang`; missing key or
+    unknown language falls back to English, then to the key itself."""
+    text = STRINGS.get(_norm_lang(lang), {}).get(key) \
+        or STRINGS["en"].get(key) or key
+    if fmt:
+        try:
+            return text.format(**fmt)
+        except (KeyError, IndexError, ValueError):
+            return text
+    return text
+
+def tu(uid, key, **fmt):
+    """tr() in the user's saved language (uid None = English)."""
+    return tr(lang_of(uid) if uid is not None else "en", key, **fmt)
+
+def lang_flag(lang):
+    lang = _norm_lang(lang)
+    return next(flag for code, flag, _name in LANGS if code == lang)
+
+def language_button(uid):
+    return Button.inline(
+        f"🌐 {tu(uid, 'language')} {lang_flag(lang_of(uid))}",
+        b"ui:lang")
+
+def lang_picker_view(uid):
+    """Flag + native-name buttons, 2 per row, ✅ on the current
+    language, standard 🔙 Back (ui:home) underneath."""
+    current = lang_of(uid)
+    buttons = []
+    for i in range(0, len(LANGS), 2):
+        row = []
+        for code, flag, name in LANGS[i:i + 2]:
+            label = f"{flag} {name}" + (" ✅" if code == current
+                                         else "")
+            row.append(Button.inline(
+                label, f"ui:lang:{code}".encode()))
+        buttons.append(row)
+    text = (f"🌐 **{tu(uid, 'language')}**\n{SEP}\n"
+            f"👇 {tu(uid, 'choose_language')}")
+    return text, with_back(buttons, uid)
+def top_view(uid):
+    from collections import Counter
+    c=Counter()
+    for e in STORE.get("log",[]):
+        ext=(e.get("file") or "").rsplit(".",1)[-1].lower()[:8] if "." in (e.get("file") or "") else "file"
+        c[ext]+=1
+    lines=["🏆 **Top file types**",SEP]
+    if not c: lines.append("No links yet — be first! 📤")
+    for i,(k,v) in enumerate(c.most_common(10),1):
+        lines.append(f"{i}. .{k} {'█'*min(10,v)} {v}")
+    return "\n".join(lines),[[Button.url(tu(uid,"share"),share_bot_url("src_share_top")),back_button(uid)]]
+def onboarding_view(uid,step=1):
+    step=min(max(step,1),3)
+    title=tu(uid,f"ob{step}_title"); body=tu(uid,f"ob{step}")
+    btns=[]
+    if step<3: btns.append([Button.inline(tu(uid,"next"),f"ob:{step+1}".encode()),Button.inline(tu(uid,"skip"),b"ob:skip")])
+    else: btns.append([Button.inline(tu(uid,"done"),b"ob:done")])
+    if step>1: btns.append([Button.inline(tu(uid,"back"),f"ob:{step-1}".encode())])
+    btns.append([language_button(uid)])
+    return f"{title}\n{SEP}\n{body}\n\n{tu(uid,'step',step=step)}",btns
+
 def start_view(user_id):
     """Short, button-first. Returning users get their own numbers."""
     buttons = [
-        [Button.inline("📤 Send a file — get link", b"ui:sendfile")],
-        [Button.inline("🔗 My Links", b"ui:mylinks"),
-         Button.inline("❓ Help", b"ui:help")],
-        [Button.inline("📊 Status", b"ui:status"),
-         Button.inline("💬 Support", b"ui:support")],
+        [Button.inline(tu(user_id, "send_file_link"), b"ui:sendfile")],
+        [Button.inline(tu(user_id, "my_links"), b"ui:mylinks"),
+         Button.inline(tu(user_id, "help"), b"ui:help")],
+        [Button.inline(tu(user_id, "status"), b"ui:status"),
+         Button.inline(tu(user_id, "support"), b"ui:support")],
+        [Button.inline(tu(user_id, "top"), b"ui:top"),
+         language_button(user_id),
+         Button.url(tu(user_id, "share"),
+                    share_bot_url("src_share_start"))],
+        [Button.inline(tu(user_id, "all_bots"), b"ui:help")],
     ]
+    extras = []
     if ai_enabled():
-        buttons[-1].append(Button.inline("🤖 Ask AI", b"ui:ai"))
+        extras.append(Button.inline("🤖 Ask AI", b"ui:ai"))
     if is_admin(user_id):
-        buttons[-1].append(Button.inline("👑 Admin Panel", b"adm:home"))
-    if is_returning(user_id):
+        extras.append(Button.inline("👑 Admin Panel", b"adm:home"))
+    if extras:
+        buttons.append(extras)
+    buttons.append(request_bot_button(user_id))
+    lang = lang_of(user_id)
+    if lang == "ur":
+        text=("🔗 **Anonn File Link ⚡**\n"+SEP+"\n"+tu(user_id,"welcome"))
+    elif lang != "en":
+        text = ("🔗 **Anonn File Link ⚡**\n" f"{SEP}\n")
+        if is_returning(user_id):
+            st = own_stats(user_id)
+            text += (tu(user_id, "welcome_back", links=st["links"],
+                        downloads=st["downloads"])
+                     + f"\n{SEP}\n")
+        text += tu(user_id, "welcome")
+    elif is_returning(user_id):
         st = own_stats(user_id)
         text = ("🔗 **Anonn File Link ⚡**\n"
-                f"Welcome back! 🔗 {st['links']} links · "
+                f"{SEP}\n"
+                "👋 Welcome back!\n"
+                f"🔗 {st['links']} links · "
                 f"⬇️ {st['downloads']} downloads\n"
-                "👇 Send any file (≤2 GB) — instant download + stream "
-                "link, no expiry.")
+                f"{SEP}\n"
+                "👇 Send any file (≤2 GB)\n"
+                "⬇️ Instant download + stream link\n"
+                "📦 ZIP? Tap **Preview inside ZIP** —\n"
+                "     link single files, no extracting")
     else:
         text = ("🔗 **Anonn File Link ⚡**\n"
-                "👇 **Send any file now** (≤2 GB) — that's it. You get a "
-                "direct download + stream link instantly.\n"
-                "🚫 No force-subscribe · ⚡ no expiry · 🎬 watch page · "
-                "🚫 revoke + counts in My Links")
+                f"{SEP}\n"
+                "👇 **Send any file now** (≤2 GB)\n"
+                "⬇️ Direct download + stream link\n"
+                "▶️ Videos get a watch page\n"
+                f"{SEP}\n"
+                "🚫 No force-subscribe\n"
+                "⚡ No expiry by default\n"
+                "📦 ZIP? Preview inside &\n"
+                "     link single files")
     return text, buttons
 
 HELP_TOPICS = {
     "getlink": ("📤 Get a link",
-                "Send or forward any file (up to 2 GB) in this chat — "
-                "no force-subscribe, no commands to learn. You get a "
-                "direct download link instantly; videos/audio also get "
-                "a Watch page. Links don't expire unless you set expiry."),
+                "1️⃣ Send or forward any file (≤2 GB)\n"
+                "2️⃣ Get a direct download link instantly\n"
+                "▶️ Videos/audio also get a Watch page\n"
+                "🚫 No force-subscribe · no commands to learn\n"
+                "⚡ Links don't expire unless you set expiry"),
     "batch": ("📦 Batch many files",
-              "Send files quickly together (auto-batch) or /batch → "
-              "tap Finish ✅. One message with all links + a 🎬 playlist "
-              "page and 🎵 .m3u for VLC/MX."),
-    "zip": ("📂 ZIP preview",
-            "Send a .zip and tap 📂 Preview Contents: see what's "
-            "inside without downloading it, search entries, and tap "
-            "any file for its own download/stream link — it streams "
-            "straight out of the ZIP. Password/other-format entries: "
-            "[extract with @anonn_unzip_bot]"
-            "(https://t.me/anonn_unzip_bot?start=src_filelink_help_zip)."),
+              "📂 Send files quickly together (auto-batch)\n"
+              "   — or /batch, then tap Finish ✅\n"
+              "🔗 One message with all links\n"
+              "🎬 Playlist page + 🎵 .m3u for VLC/MX"),
+    "zip": ("📦 ZIP preview",
+            "1️⃣ Send a .zip file\n"
+            "2️⃣ Tap 📦 **Preview inside ZIP**\n"
+            "3️⃣ Tap any file inside 👇\n"
+            "⬇️ Get its own download / stream link\n"
+            "⚡ Streams straight out of the ZIP —\n"
+            "     no downloading or extracting first\n"
+            "🔍 Search inside works too\n"
+            f"🔐 Password / other formats (rar, 7z…):\n"
+            f"     extract with @{UNZIP_BOT_USERNAME} 👇"),
     "password": ("🔐 Password link",
-                 "On a link message tap ➕ More options → 🔐 Password "
-                 "Link, then send the password. Opening that link asks "
-                 "for it first."),
+                 "1️⃣ On a link message: ➕ More options\n"
+                 "2️⃣ Tap 🔐 Password Link\n"
+                 "3️⃣ Send the password\n"
+                 "🔑 Opening that link asks for it first"),
     "expiry": ("⏳ Expiring link",
-               "On a link message tap ➕ More options → ⏳ Expiry, then "
-               "pick 24 hours, 7 days or forever."),
+               "1️⃣ On a link message: ➕ More options\n"
+               "2️⃣ Tap ⏳ Expiry\n"
+               "3️⃣ Pick 24 hours, 7 days or forever"),
     "mylinks": ("🔗 My links & revoke",
-                "/mylinks shows your latest links with download counts. "
-                "🚫 Revoke kills a link (with confirmation); "
-                "♻️ Restore brings it back."),
+                "🔗 /mylinks — your latest links + counts\n"
+                "🚫 Revoke kills a link (asks first)\n"
+                "♻️ Restore brings it back"),
     "groups": ("👥 Groups & channels",
-               f"In groups: reply to a file with /link or mention "
-               f"@{BOT_USERNAME}. In channels: add me as admin and "
-               "post /enablechannel there — new file posts get "
-               "Download/Watch buttons automatically. Anywhere: type "
-               f"@{BOT_USERNAME} inline to share the bot or your "
-               "recent links."),
+               "👥 Groups: reply to a file with /link\n"
+               f"     or mention @{BOT_USERNAME}\n"
+               "📣 Channels: add me as admin, then\n"
+               "     post /enablechannel there\n"
+               "⬇️ New file posts get Download/Watch\n"
+               "     buttons automatically\n"
+               f"✨ Anywhere: type @{BOT_USERNAME} inline"),
     "ai": ("🤖 AI summarize & ask",
-           "On small text/PDF files tap 🤖 Summarize for a short AI "
-           "summary. /ai <question> asks the AI anything. Daily caps "
-           "apply; AI answers may be wrong — verify important facts."),
+           "🤖 Small text/PDF: tap Summarize\n"
+           "💬 /ai <question> — ask anything\n"
+           "⏳ Daily caps apply\n"
+           "⚠️ AI answers may be wrong — verify"),
     "support": ("💬 Support",
-                "/support then describe the problem — you get a ticket "
-                "ID and an admin replies here."),
+                "💬 /support, then describe the problem\n"
+                "🎫 You get a ticket ID\n"
+                "↩️ An admin replies right here"),
     "terms": ("📜 Terms", None),  # filled from terms_text()
 }
 
 def terms_text():
-    return ("📜 **Terms — Anonn File Link**\n\n"
+    return (f"📜 **Terms — Anonn File Link**\n{SEP}\n"
             "• This bot only creates links to files you send it.\n"
             "• 🚫 No 18+/adult content.\n"
             "• 🚫 No copyrighted material you don't have rights to share.\n"
@@ -4446,43 +5325,64 @@ def terms_text():
                "personal information. AI output may be wrong."
                if ai_enabled() else ""))
 
-def help_view():
-    """Task index: one button per task."""
+def help_view(uid=None):
+    """Task index: one button per task, 2 per row, Back at the end.
+    Live sibling bots from the catalog auto-appear as cross-promo
+    rows (none until one flips to "live" in BOTS)."""
     keys = [k for k in HELP_TOPICS if k != "ai" or ai_enabled()]
-    buttons = [[Button.inline(HELP_TOPICS[k][0],
+    buttons = [[Button.inline(tu(uid, f"topic_{k}"),
                               f"ui:help:{k}".encode())
                 for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
-    buttons.append([Button.inline("📤 Send a file", b"ui:sendfile"),
-                    Button.inline("💬 Support", b"ui:support")])
-    return ("❓ **Help — what do you want to do?**\n"
-            "Pick a task 👇", buttons)
-
-def help_topic_view(topic):
-    title, body = HELP_TOPICS.get(topic, HELP_TOPICS["getlink"])
-    if topic == "terms":
-        body = terms_text()
-        text = body
-    else:
-        text = f"❓ **{title}**\n\n{body}"
-    buttons = [[Button.inline("🔙 All help topics", b"ui:help"),
-                Button.inline("📤 Send a file", b"ui:sendfile")]]
-    if topic == "support":
-        buttons[0][1] = Button.inline("💬 Open support", b"ui:support")
-    if topic == "mylinks":
-        buttons[0][1] = Button.inline("🔗 My Links", b"ui:mylinks")
+    text = (tu(uid, "help_title") + "\n"
+            f"{SEP}\n"
+            + tu(uid, "pick_task"))
+    promo = cross_promo_buttons("src_filelink_help")
+    if promo:
+        text += f"\n{SEP}\n" + tu(uid, "family")
+        buttons.extend(promo)
+    buttons.append([Button.inline(tu(uid, "send_file"), b"ui:sendfile"),
+                    back_button(uid)])
+    buttons.append(request_bot_button(uid))
     return text, buttons
+
+def help_topic_view(topic, uid=None):
+    _en_title, body = HELP_TOPICS.get(topic, HELP_TOPICS["getlink"])
+    title = tu(uid, f"topic_{topic}") \
+        if topic in HELP_TOPICS else tu(uid, "topic_getlink")
+    if topic == "terms":
+        text = terms_text()
+    else:
+        text = f"❓ **{title}**\n{SEP}\n{body}"
+    buttons = []
+    if topic == "zip":
+        # Contextual cross-promo: extract-everything lives in Unzip.
+        buttons.append([cross_promo_button(
+            "unzip", "src_filelink_help_zip",
+            label="Extract with Unzip")])
+    buttons.append([Button.inline(tu(uid, "all_help_topics"), b"ui:help"),
+                    Button.inline(tu(uid, "send_file"), b"ui:sendfile")])
+    if topic == "support":
+        buttons[-1][1] = Button.inline(tu(uid, "open_support"),
+                                       b"ui:support")
+    if topic == "mylinks":
+        buttons[-1][1] = Button.inline(tu(uid, "my_links"),
+                                       b"ui:mylinks")
+    return text, with_back(buttons, uid)
 
 def status_text(user_id=None):
     """User-centred: non-admins see only their own numbers.
     Admins additionally see global totals."""
-    lines = ["⚡ **Anonn File Link — Status**", "━━━━━━━━━━━━━━━",
-             "🟢 Online", f"⏱ Uptime: {_uptime()}"]
+    lines = ["⚡ **Anonn File Link — "
+             + tu(user_id, "status").split(" ", 1)[-1] + "**", SEP,
+             tu(user_id, "online"),
+             tu(user_id, "uptime", time=_uptime())]
     if user_id is not None:
         st = own_stats(user_id)
-        lines.append(f"🔗 Your links: {st['links']} · "
-                     f"📦 {human_size(st['bytes'])}")
-        lines.append(f"⬇️ {st['downloads']} downloads · "
-                     f"▶️ {st['streams']} streams on your links")
+        lines += [SEP,
+                  f"🔗 Your links: {st['links']} · "
+                  f"📦 {human_size(st['bytes'])}",
+                  f"⬇️ {st['downloads']} downloads",
+                  f"▶️ {st['streams']} streams"]
         if not is_admin(user_id):
             used = len(rate_hits(user_id))
             lines.append(f"⏳ Rate: {used}/{RATE_LIMIT} files this hour")
@@ -4491,8 +5391,10 @@ def status_text(user_id=None):
                              f"{ai_daily_cap(user_id)}")
             if used:
                 reset = rate_reset_time(user_id)
-                lines.append(f"   Next slot frees {human_eta(reset - time.time())} "
-                             f"({pkt_time(reset, with_date=False)})")
+                lines.append(
+                    f"🕘 Next slot frees "
+                    f"{human_eta(reset - time.time())} "
+                    f"({pkt_time(reset, with_date=False)})")
     if user_id is not None and is_admin(user_id):
         users = STORE.get("users", {})
         total_files = sum(u.get("files", 0) for u in users.values())
@@ -4501,9 +5403,9 @@ def status_text(user_id=None):
                         for c in STORE.get("counts", {}).values())
         streams = sum(c.get("s", 0)
                       for c in STORE.get("counts", {}).values())
-        lines += ["━━━━━━━━━━━━━━━", "👑 **Global (admin)**",
-                  f"👥 {len(users)} users · 📂 {total_files} files · "
-                  f"📦 {human_size(total_bytes)}",
+        lines += [SEP, "👑 **Global (admin)**",
+                  f"👥 {len(users)} users",
+                  f"📂 {total_files} files · 📦 {human_size(total_bytes)}",
                   f"⬇️ {downloads} downloads · ▶️ {streams} streams"]
         cache = meta_cache_status()
         lines.append(
@@ -4519,36 +5421,42 @@ def status_text(user_id=None):
     return "\n".join(lines)
 
 def status_view(user_id):
-    buttons = [[Button.inline("🔗 My Links", b"ui:mylinks"),
-                Button.inline("❓ Help", b"ui:help")]]
+    buttons = [[Button.inline(tu(user_id, "my_links"), b"ui:mylinks"),
+                Button.inline(tu(user_id, "help"), b"ui:help")]]
     if is_admin(user_id):
-        buttons[0].append(Button.inline("👑 Admin Panel", b"adm:home"))
-    return status_text(user_id), buttons
+        buttons.append([Button.inline("👑 Admin Panel", b"adm:home")])
+    return status_text(user_id), with_back(buttons, user_id)
 
 def mylinks_view(user_id):
     mine = [e for e in STORE.get("log", [])
             if str(e.get("user_id")) == str(user_id)
             and e.get("chat_id") is not None][-10:][::-1]
     if not mine:
-        return ("🔗 **My Links**\n\nNo links yet — send me a file and "
-                "your first link will appear here!",
-                [[Button.inline("📤 Send a file", b"ui:sendfile"),
-                  Button.inline("❓ Help", b"ui:help")]])
-    lines = ["🔗 **My Links** (latest 10)", "━━━━━━━━━━━━━━━"]
+        return (f"**{tu(user_id, 'my_links')}**\n"
+                f"{SEP}\n"
+                + tu(user_id, "no_links") + "\n"
+                + tu(user_id, "no_links_hint"),
+                with_back([[Button.inline(tu(user_id, "send_file"),
+                                          b"ui:sendfile"),
+                            Button.inline(tu(user_id, "help"),
+                                          b"ui:help")]], user_id))
+    lines = [f"**{tu(user_id, 'my_links')}** (latest 10)", SEP]
     buttons = []
-    for e in mine:
+    for i, e in enumerate(mine, 1):
         meta = {"chat_id": e["chat_id"], "message_id": e["message_id"],
                 "name": e["file"], "size": e["size"], "mime": e.get("mime")}
         d, s = hit_counts(meta)
         revoked = is_revoked(meta)
         lines.append(
-            f"{'🚫' if revoked else '📄'} **{md_escape(e['file'])}** "
-            f"({human_size(e['size'])})\n"
-            f"   ⬇️ {d} downloads · ▶️ {s} streams"
+            f"{i}. {'🚫' if revoked else '📄'} "
+            f"**{md_escape(e['file'])}**\n"
+            f"     📦 {human_size(e['size'])} · "
+            f"⬇️ {d} downloads · ▶️ {s} streams"
             + (" · **revoked**" if revoked else ""))
         row = []
         if PUBLIC_BASE_URL and not revoked:
-            row.append(Button.url("⬇️ Link", direct_link(meta)))
+            row.append(Button.url(
+                f"⬇️ {_short(e['file'], 30)}", direct_link(meta)))
             row.append(Button.inline(
                 "🚫 Revoke",
                 f"my:revoke:{e['chat_id']}:{e['message_id']}".encode()))
@@ -4558,7 +5466,10 @@ def mylinks_view(user_id):
                 f"my:restore:{e['chat_id']}:{e['message_id']}".encode()))
         if row:
             buttons.append(row)
-    return "\n".join(lines), buttons or None
+    buttons.append([Button.inline(tu(user_id, "send_file"),
+                                  b"ui:sendfile"),
+                    back_button(user_id)])
+    return "\n".join(lines), buttons
 
 def _entry_day(e):
     return pkt_day(e.get("ts") or e.get("time"))
@@ -4667,7 +5578,7 @@ def admin_home():
          Button.inline("🕘 Recent Files", b"adm:recent:0")],
         [Button.inline("📣 Broadcast", b"adm:broadcast"),
          Button.inline("🔍 Search", b"adm:search")],
-        [Button.inline("🔄 Refresh", b"adm:home")],
+        [Button.inline("🔄 Refresh", b"adm:home"), back_button()],
     ]
     return text, buttons
 
@@ -4868,6 +5779,8 @@ def batch_summary(items):
             Button.url("🎵 .m3u for VLC/MX", playlist_m3u_link(items))])
     buttons.append([Button.url("📤 Share Bot",
                                 share_bot_url("src_share_batch"))])
+    buttons.append([Button.inline("🔗 My Links", b"ui:mylinks"),
+                    back_button()])
     return "\n".join(lines)[:4000], buttons
 
 def batch_screen(items, explicit=True):
@@ -4919,8 +5832,9 @@ async def cancel_batch(key, event=None, edit_event=False):
     if batch and batch.get("timer"):
         batch["timer"].cancel()
     text = "📦 Batch cancelled — no links were sent for it."
-    buttons = [[Button.inline("📤 Send a file", b"ui:sendfile"),
-                Button.inline("❓ Help", b"ui:help")]]
+    buttons = with_back([[Button.inline("📤 Send a file",
+                                        b"ui:sendfile"),
+                          Button.inline("❓ Help", b"ui:help")]])
     msg = (batch or {}).get("screen_msg")
     if msg is not None and hasattr(msg, "edit"):
         try:
@@ -5118,11 +6032,13 @@ def find_ticket(ticket_id):
             return t
     return None
 
-def support_prompt_view():
-    return ("💬 **Support**\nDescribe your problem in one message and "
-            "I'll open a ticket for the admins. (/cancel to abort)",
-            [[Button.inline("❓ Help", b"ui:help"),
-              Button.inline("✖️ Cancel", b"ui:cancel")]])
+def support_prompt_view(uid=None):
+    return (f"**{tu(uid, 'support')}**\n"
+            f"{SEP}\n"
+            + tu(uid, "support_prompt"),
+            with_back([[Button.inline(tu(uid, "help"), b"ui:help"),
+                        Button.inline(tu(uid, "cancel"),
+                                      b"ui:cancel")]], uid))
 
 SUPPORT_COOLDOWN = 300  # one ticket / 5 min / user (admin-notify spam)
 
@@ -5160,6 +6076,79 @@ async def open_support_ticket(event, text):
         "An admin will reply here — keep this chat open.",
         buttons=[[Button.inline("❓ Help", b"ui:help")]])
     return ticket
+
+# --------------------------------------------------- Free bot requests
+_bot_request_awaiting = {}   # user_id -> expiry ts
+BOT_REQUEST_COOLDOWN = 86400  # anti-spam: 1 request / day / user
+
+def bot_request_recent(user_id, now=None):
+    """Latest request inside the 1/day window, else None."""
+    now = time.time() if now is None else now
+    for entry in reversed(STORE.get("bot_requests", [])):
+        if str(entry.get("user_id")) == str(user_id) \
+                and now - (entry.get("ts") or 0) < BOT_REQUEST_COOLDOWN:
+            return entry
+    return None
+
+def create_bot_request(user_id, display, username, idea, now=None):
+    """Permanently save one request (data.json + permanent GitHub
+    log via sync, archive-sharded like tickets). The 1/day check
+    and the append share the lock, so racing submits can't both
+    land. Returns the entry, or None when today's slot is used."""
+    now = time.time() if now is None else now
+    with _lock:
+        if bot_request_recent(user_id, now):
+            return None
+        entry = {"user_id": user_id, "name": display,
+                 "username": username, "idea": (idea or "")[:2000],
+                 "time": time.strftime("%Y-%m-%d %H:%M UTC",
+                                       time.gmtime(now)),
+                 "ts": now}
+        STORE.setdefault("bot_requests", []).append(entry)
+        save_store(STORE)
+    sync_log_async()
+    return entry
+
+def bot_request_prompt_view(uid=None):
+    return (f"**{tu(uid, 'request_bot')}**\n"
+            f"{SEP}\n"
+            + tu(uid, "request_bot_prompt"),
+            [[Button.inline(tu(uid, "cancel"), b"ui:cancel"),
+              back_button(uid)]])
+
+def bot_request_limit_view(uid=None):
+    return (f"**{tu(uid, 'request_bot')}**\n"
+            f"{SEP}\n"
+            + tu(uid, "request_bot_limit"),
+            with_back([], uid))
+
+async def submit_bot_request(event, text):
+    display, uname = _display_name(event)
+    entry = create_bot_request(event.sender_id, display, uname, text)
+    if entry is None:
+        view, buttons = bot_request_limit_view(event.sender_id)
+        await event.reply(view, buttons=buttons)
+        return None
+    handle = f" (@{uname})" if uname else ""
+    for admin_id in all_admins():  # owner DM, best-effort
+        if _client is None:
+            break
+        try:
+            await _client.send_message(
+                admin_id,
+                f"💡 **New free bot request**\n"
+                f"👤 {md_escape(display)}{handle} "
+                f"(`{event.sender_id}`)\n"
+                f"🕘 {pkt_time(entry['ts'])}\n\n"
+                f"{md_escape(entry['idea'])}")
+        except Exception as e:
+            print(f"Bot request notify error: {e!r}",
+                  file=sys.stderr)
+            record_failure("bot_request_notify")
+    await event.reply(
+        tu(event.sender_id, "request_bot_done"),
+        buttons=[[back_button(event.sender_id)]])
+    return entry
 
 # ------------------------------------------------------------ Inline mode
 
@@ -5202,6 +6191,7 @@ async def on_inline(event):
             and not is_admin(event.sender_id)):
         await event.answer([], cache_time=0, private=True)
         return
+    await ensure_default_lang(event)
     results = inline_results(event.builder, event.sender_id,
                              getattr(event, "text", "") or "")
     await event.answer(results, cache_time=0, private=True)
@@ -5237,57 +6227,109 @@ async def _edit_or_send(event, text, buttons=None):
 
 async def on_callback(event):
     if event.sender_id in STORE.get("blocked", []):
-        await event.answer("⛔ Blocked.", alert=True)
+        await event.answer(tu(event.sender_id, "err_blocked"),
+                           alert=True)
         return
     if ALLOWED and event.sender_id not in ALLOWED \
             and not is_admin(event.sender_id):
-        await event.answer("⛔ This bot is private.", alert=True)
+        await event.answer(tu(event.sender_id, "err_private"),
+                           alert=True)
         return
+    # First contact may be a button tap: seed default language
+    # before rendering (a ui:lang:<code> tap below still overrides).
+    await ensure_default_lang(event)
     # Callback data is client-supplied: never trust it, and never let
     # invalid UTF-8 crash the handler.
     data = event.data.decode("utf-8", "replace") \
         if isinstance(event.data, bytes) else str(event.data)
     try:
         # ---- generic UI / help / support entry ----
+        if data.startswith("ob:"):
+            await event.answer()
+            if data in ("ob:skip","ob:done"):
+                with _lock:
+                    STORE.setdefault("users",{}).setdefault(str(event.sender_id),{})["onboarded"]=True; save_store(STORE)
+                text,buttons=start_view(event.sender_id)
+            else:
+                text,buttons=onboarding_view(event.sender_id,int(data.split(":")[1]))
+            await _edit_or_send(event,text,buttons); return
         if data.startswith("ui:"):
             await event.answer()
             if data == "ui:help":
-                text, buttons = help_view()
+                text, buttons = help_view(event.sender_id)
             elif data.startswith("ui:help:"):
-                text, buttons = help_topic_view(data.split(":", 2)[2])
+                text, buttons = help_topic_view(
+                    data.split(":", 2)[2], event.sender_id)
             elif data == "ui:mylinks":
                 text, buttons = mylinks_view(event.sender_id)
             elif data == "ui:status":
                 text, buttons = status_view(event.sender_id)
+            elif data == "ui:top":
+                text, buttons = top_view(event.sender_id)
+            elif data == "ui:lang":
+                text, buttons = lang_picker_view(event.sender_id)
+            elif data.startswith("ui:lang:"):
+                # Unknown code -> English via set_lang normalization;
+                # land on start so the new language is visible at once.
+                set_lang(event.sender_id, data.split(":", 2)[2])
+                text, buttons = start_view(event.sender_id)
             elif data == "ui:sendfile":
                 text, buttons = (
-                    "📤 **Send a file**\nSend or forward any file "
-                    "(up to 2 GB) in this chat and I'll reply with a "
-                    "direct download + stream link. ⚡",
-                    [[Button.inline("📦 Batch many files", b"ui:help:batch"),
-                      Button.inline("❓ Help", b"ui:help")]])
+                    f"**{tu(event.sender_id, 'send_file')}**\n"
+                    f"{SEP}\n"
+                    + tu(event.sender_id, "sendfile_body"),
+                    [[Button.inline(
+                        tu(event.sender_id, "topic_zip"),
+                        b"ui:help:zip"),
+                      Button.inline(
+                        tu(event.sender_id, "topic_batch"),
+                        b"ui:help:batch")],
+                     [Button.inline(tu(event.sender_id, "help"),
+                                    b"ui:help")]])
             elif data == "ui:ai":
                 text, buttons = (
-                    "🤖 **Ask AI**\nSend `/ai your question` — e.g. "
-                    "`/ai explain DNS simply`.\nOn small text/PDF files "
-                    "you also get a 🤖 Summarize button.\n"
-                    f"Daily cap: {ai_daily_cap(event.sender_id)}/day.\n"
+                    "🤖 **Ask AI**\n"
+                    f"{SEP}\n"
+                    "💬 Send `/ai your question`\n"
+                    "     e.g. `/ai explain DNS simply`\n"
+                    "📄 Small text/PDF files also get\n"
+                    "     a 🤖 Summarize button\n"
+                    f"⏳ Daily cap: {ai_daily_cap(event.sender_id)}/day\n"
                     + AI_DISCLAIMER,
-                    [[Button.inline("❓ Help", b"ui:help")]])
+                    [[Button.inline(tu(event.sender_id, "help"),
+                                    b"ui:help")]])
             elif data == "ui:support":
+                _bot_request_awaiting.pop(event.sender_id, None)
                 _support_awaiting[event.sender_id] = time.time() + 600
-                text, buttons = support_prompt_view()
+                text, buttons = support_prompt_view(event.sender_id)
+            elif data == "ui:request_bot":
+                if bot_request_recent(event.sender_id):
+                    _bot_request_awaiting.pop(event.sender_id, None)
+                    text, buttons = bot_request_limit_view(
+                        event.sender_id)
+                else:
+                    _support_awaiting.pop(event.sender_id, None)
+                    _bot_request_awaiting[event.sender_id] = \
+                        time.time() + 600
+                    text, buttons = bot_request_prompt_view(
+                        event.sender_id)
             elif data == "ui:retry":
                 text, buttons = start_view(event.sender_id)
                 text = "🔁 Let's try again — send the file once more.\n\n" + text
-            elif data == "ui:cancel":
+            elif data in ("ui:home", "ui:cancel"):
+                # Back/Cancel always lands on the start screen and
+                # clears any half-open support prompt.
                 _support_awaiting.pop(event.sender_id, None)
+                _bot_request_awaiting.pop(event.sender_id, None)
+                _pw_awaiting.pop(event.sender_id, None)
+                _zip_search_awaiting.pop(event.sender_id, None)
                 text, buttons = start_view(event.sender_id)
             else:
                 text, buttons = start_view(event.sender_id)
             if data not in ("ui:home", "ui:cancel", "ui:retry"):
-                buttons = list(buttons or [])
-                buttons.append([Button.inline("🔙 Back", b"ui:home")])
+                # Every non-home screen gets exactly one Back row
+                # (views that already carry one are not doubled).
+                buttons = with_back(buttons, event.sender_id)
             await _edit_or_send(event, text, buttons)
             return
         # ---- batch Finish / Cancel ----
@@ -5335,7 +6377,8 @@ async def on_callback(event):
                                  "name": e["file"], "size": e["size"],
                                  "mime": e.get("mime")}
                 if not owned:
-                    await event.answer("⛔ Not your file.", alert=True)
+                    await event.answer(tu(event.sender_id, "err_not_yours"),
+                                       alert=True)
                     return
                 meta = _result_metas.get((str(chat_id), str(message_id))) \
                     or owned
@@ -5353,7 +6396,8 @@ async def on_callback(event):
                 return
             meta = _meta_owned(chat_id, message_id, event.sender_id)
             if not meta:
-                await event.answer("⛔ Not your file.", alert=True)
+                await event.answer(tu(event.sender_id, "err_not_yours"),
+                                       alert=True)
                 return
             if kind == "pw":
                 _pw_awaiting[event.sender_id] = (
@@ -5361,9 +6405,12 @@ async def on_callback(event):
                 await event.answer()
                 await _send_private(
                     event,
-                    f"🔐 Send the password for **{md_escape(meta['name'])}** "
-                    "in this chat. I'll reply with a password-protected "
-                    "link. (/cancel to abort)")
+                    f"🔐 **Password link**\n{SEP}\n"
+                    f"📂 {md_escape(meta['name'])}\n"
+                    "✍️ Send the password in this chat\n"
+                    "🔑 I'll reply with a protected link",
+                    buttons=[[Button.inline("✖️ Cancel",
+                                            b"ui:cancel")]])
                 return
             if kind == "exp":
                 await event.answer()
@@ -5378,7 +6425,7 @@ async def on_callback(event):
                             f"opt:expval:{chat_id}:{message_id}:604800".encode()),
                         Button.inline("♾ Forever",
                             f"opt:expval:{chat_id}:{message_id}:0".encode()),
-                    ]])
+                    ], [Button.inline("✖️ Cancel", b"ui:cancel")]])
                 return
             if kind == "expval":
                 seconds = int(parts[4])
@@ -5405,7 +6452,8 @@ async def on_callback(event):
             _, _, chat_id, message_id = data.split(":", 3)
             meta = _meta_owned(chat_id, message_id, event.sender_id)
             if not meta:
-                await event.answer("⛔ Not your file.", alert=True)
+                await event.answer(tu(event.sender_id, "err_not_yours"),
+                                       alert=True)
                 return
             if not is_summarizable(meta):
                 await event.answer("🤖 Only small text/PDF files "
@@ -5504,10 +6552,11 @@ async def on_callback(event):
                             "size": entry_log["size"],
                             "mime": entry_log.get("mime")}
             if not meta:
-                await event.answer("⛔ Not your file.", alert=True)
+                await event.answer(tu(event.sender_id, "err_not_yours"),
+                                       alert=True)
                 return
             if not is_zip(meta.get("name"), meta.get("mime")):
-                await event.answer("📂 Preview works for .zip files.",
+                await event.answer("📦 Preview works for .zip files.",
                                    alert=True)
                 return
             if action == "s":
@@ -5516,9 +6565,12 @@ async def on_callback(event):
                 await event.answer()
                 await _send_private(
                     event,
-                    f"🔍 Send a name to search inside "
-                    f"**{md_escape(meta['name'])}** "
-                    "(e.g. `movie`). /cancel to abort.")
+                    f"🔍 **Search inside ZIP**\n{SEP}\n"
+                    f"📦 {md_escape(meta['name'])}\n"
+                    "✍️ Send a name to search for\n"
+                    "     e.g. `movie`",
+                    buttons=[[Button.inline("✖️ Cancel",
+                                            b"ui:cancel")]])
                 return
             page = 0
             if action == "x":
@@ -5535,7 +6587,7 @@ async def on_callback(event):
                 record_failure("zip_preview")
                 await event.answer(
                     "⚠️ Couldn't read that ZIP right now — try again "
-                    "or use @anonn_unzip_bot.", alert=True)
+                    f"or use @{UNZIP_BOT_USERNAME}.", alert=True)
                 return
             if action == "p":
                 page = int(parts[4]) if len(parts) > 4 else 0
@@ -5561,7 +6613,8 @@ async def on_callback(event):
             return
         # ---- admin-only below ----
         if not is_admin(event.sender_id):
-            await event.answer("⛔ Admin only.", alert=True)
+            await event.answer(tu(event.sender_id, "err_admin_only"),
+                               alert=True)
             return
         # support reply button
         if data.startswith("sup:reply:"):
@@ -5749,7 +6802,7 @@ async def on_callback(event):
         print(f"Callback error: {e!r}", file=sys.stderr)
         record_failure("callback")
         try:
-            await event.answer("⚠️ Something failed — try Help/Support.",
+            await event.answer(tu(event.sender_id, "err_failed_short"),
                                alert=True)
         except Exception:
             pass
@@ -6051,12 +7104,15 @@ async def process_file(event, message):
                 pass  # requester-only reply sent; no group spam
             else:
                 await event.reply(
-                f"⚡ **Your Link Generated!**\n\n"
+                f"⚡ **Your Link Generated!**\n"
+                f"{SEP}\n"
                 f"📂 **File:** {safe_name}\n"
                 f"📦 **Size:** {human_size(size)}\n"
-                f"📥 **Download:** {link}\n\n"
-                f"🔸 No expiry — streams straight from Telegram.\n"
-                f"🔗 Manage links: /mylinks · 📦 /batch for many files",
+                f"📥 **Download:** {link}"
+                f"{archive_hint_text(meta)}\n"
+                f"{SEP}\n"
+                f"🔸 No expiry — streams straight from Telegram\n"
+                f"🔗 /mylinks · 🗂 /batch for many files",
                 buttons=file_reply_buttons(meta),
             )
             if private:  # candidate: more files within window -> batch
@@ -6113,6 +7169,9 @@ async def on_message(event):
             return
         if ALLOWED and event.sender_id not in ALLOWED:
             return
+        # Acting on a group request is first contact too; ignored
+        # group chatter above never triggers a sender fetch.
+        await ensure_default_lang(event)
         if message.media:
             await process_file(event, message)
             return
@@ -6125,6 +7184,9 @@ async def on_message(event):
     if ALLOWED and event.sender_id not in ALLOWED:
         await event.reply("Sorry, this bot is private.")
         return
+    # First contact: default to the user's Telegram language
+    # before any screen/file reply renders (manual pick wins).
+    await ensure_default_lang(event)
     if message.media and (not text.startswith("/")
                           or cmd0 == "/link" or mentioned):
         await process_file(event, message)
@@ -6212,6 +7274,19 @@ async def on_message(event):
             bc_state.setdefault("audience", "all")
             view, buttons = broadcast_preview_view(event.sender_id)
             await event.reply(view, buttons=buttons)
+            return
+    # Free bot request compose.
+    if text and _bot_request_awaiting.get(event.sender_id, 0) \
+            > time.time():
+        if text.lower() == "/cancel":
+            _bot_request_awaiting.pop(event.sender_id, None)
+            await event.reply(
+                tu(event.sender_id, "request_bot_cancelled"),
+                buttons=[[back_button(event.sender_id)]])
+            return
+        if not text.startswith("/"):
+            _bot_request_awaiting.pop(event.sender_id, None)
+            await submit_bot_request(event, text)
             return
     # Support ticket compose.
     if text and _support_awaiting.get(event.sender_id, 0) > time.time():
@@ -6320,19 +7395,26 @@ async def on_message(event):
     if cmd in ("/enablechannel", "/disablechannel"):
         await event.reply(
             "📣 **Channel auto-links**\n"
-            "Add me as an **admin** in your channel (with edit "
-            "permission), then post /enablechannel **in the channel**. "
-            "New file posts will get ⬇️ Download / ▶️ Watch buttons "
-            "automatically. /disablechannel in the channel turns "
-            "it off.")
+            f"{SEP}\n"
+            "1️⃣ Add me as **admin** in your channel\n"
+            "     (with edit permission)\n"
+            "2️⃣ Post /enablechannel **in the channel**\n"
+            "⬇️ New file posts get Download / Watch\n"
+            "     buttons automatically\n"
+            "🛑 /disablechannel turns it off",
+            buttons=with_back(
+                [[Button.inline(tu(event.sender_id, "help"),
+                                b"ui:help")]], event.sender_id))
         return
     if cmd == "/link":
-        view, buttons = help_topic_view("getlink")
+        view, buttons = help_topic_view("getlink", event.sender_id)
         await event.reply(view, buttons=buttons)
         return
     if cmd == "/broadcast":
         if not is_admin(event.sender_id):
-            text_e, buttons_e = error_view("⛔ Admin only.", retry=False)
+            text_e, buttons_e = error_view(
+                tu(event.sender_id, "err_admin_only"), retry=False,
+                uid=event.sender_id)
             await event.reply(text_e, buttons=buttons_e)
             return
         arg = text.split(maxsplit=1)[1].strip() \
@@ -6353,20 +7435,36 @@ async def on_message(event):
             await open_support_ticket(event, arg)
         else:
             _support_awaiting[event.sender_id] = time.time() + 600
-            view, buttons = support_prompt_view()
+            view, buttons = support_prompt_view(event.sender_id)
             await event.reply(view, buttons=buttons)
         return
     if cmd == "/admin" or text == "👑 Admin Panel":
         if not getattr(event, "is_private", True):
             return
         if not is_admin(event.sender_id):
-            text_e, buttons_e = error_view("⛔ Admin only.", retry=False)
+            text_e, buttons_e = error_view(
+                tu(event.sender_id, "err_admin_only"), retry=False,
+                uid=event.sender_id)
             await event.reply(text_e, buttons=buttons_e)
             return
         await _rich_admin_summary(event)
         text, buttons = admin_home()
         await event.reply(text, buttons=buttons)
         return
+    if cmd == "/top":
+        view, buttons = top_view(event.sender_id)
+        await event.reply(view, buttons=buttons); return
+    if cmd in ("/lang", "/language"):
+        arg = text.split(maxsplit=1)[1].strip().lower() \
+            if len(text.split(maxsplit=1)) > 1 else ""
+        if arg in LANG_CODES:
+            set_lang(event.sender_id, arg)
+            view, buttons = start_view(event.sender_id)
+        else:
+            view, buttons = lang_picker_view(event.sender_id)
+        await event.reply(view, buttons=buttons); return
+    if cmd == "/share":
+        await event.reply("📤 Share Anonn File Link 👇", buttons=[[Button.url(tu(event.sender_id, "share"), share_bot_url("src_share_cmd"))],[back_button(event.sender_id)]]); return
     if cmd == "/status":
         view, buttons = status_view(event.sender_id)
         await event.reply(view, buttons=buttons)
@@ -6380,30 +7478,42 @@ async def on_message(event):
         parts = text.split(maxsplit=1)
         if len(parts) > 1:
             record_source(event, parts[1].split()[0])
-        view, buttons = start_view(event.sender_id)
+        u=STORE.get("users",{}).get(str(event.sender_id),{})
+        if not u.get("onboarded") and not is_returning(event.sender_id) and not is_admin(event.sender_id):
+            view, buttons = onboarding_view(event.sender_id,1)
+        else:
+            view, buttons = start_view(event.sender_id)
         await event.reply(view, buttons=buttons)
         return
     if cmd == "/help":
-        view, buttons = help_view()
+        view, buttons = help_view(event.sender_id)
         await event.reply(view, buttons=buttons)
         return
     if cmd == "/terms":
         await event.reply(
             terms_text(),
-            buttons=[[Button.inline("❓ Help", b"ui:help"),
-                      Button.inline("💬 Support", b"ui:support")]])
+            buttons=with_back(
+                [[Button.inline(tu(event.sender_id, "help"),
+                                b"ui:help"),
+                  Button.inline(tu(event.sender_id, "support"),
+                                b"ui:support")]], event.sender_id))
         return
     if cmd == "/paysupport":
         # Stub: this bot sells nothing (Stars tiers live in the unzip
         # bot), but Telegram expects /paysupport on bots that may
         # charge, so answer clearly instead of falling through to chat.
         await event.reply(
-            "⭐ **Payment support — Anonn File Link**\n\n"
-            "This bot is free and sells nothing — no Stars, no cards. "
-            "If you paid for a tier or big-job pass, that's "
-            "@anonn_unzip_bot: use /paysupport there with your "
-            "Telegram charge ID from the receipt. See /terms."
-        )
+            "⭐ **Payment support — Anonn File Link**\n"
+            f"{SEP}\n"
+            "🆓 This bot is free — sells nothing\n"
+            "     No Stars, no cards\n"
+            "🎫 Paid for a tier / big-job pass?\n"
+            f"     That's @{UNZIP_BOT_USERNAME} — use\n"
+            "     /paysupport there with your\n"
+            "     Telegram charge ID. See /terms.",
+            buttons=with_back([[cross_promo_button(
+                "unzip", "src_filelink_paysupport",
+                label="Open Unzip")]], event.sender_id))
         return
     if cmd == "/reset":
         with _lock:

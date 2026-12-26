@@ -221,9 +221,11 @@ def _ev(mid, name="a.zip", text="", media=True, private=True, chat=99,
 def _reset():
     bot.STORE = {"files": {}, "chats": {}, "users": {}, "log": [],
                  "counts": {}, "revoked": []}
+    bot._lang_seed_attempted.clear()
     bot._batches.clear(); bot._pw_awaiting.clear(); bot._rate.clear()
     bot._broadcast.clear(); bot._broadcast_stop.clear()
     bot._support_awaiting.clear(); bot._support_reply_awaiting.clear()
+    bot._bot_request_awaiting.clear()
     bot.ADMIN_IDS = set(); bot._client = None
 
 # password + expiry payload variants; normal link unchanged
@@ -1139,12 +1141,16 @@ _sig = _dl.split("/")[-2]
 assert _sig == bot.sign("z:" + _payload) and _sig != bot.sign(_payload)
 _inner = bot.decode_link(_payload)
 assert _inner["entry_name"] == "movie.mp4" and _inner["z_method"] == 8
-# ZIP reply buttons carry Preview Contents; non-zip does not.
-_flat = [b for row in bot.file_reply_buttons(_zmeta) for b in row]
-assert any("Preview Contents" in b[0] for b in _flat)
+# ZIP reply: prominent full-width "Preview inside ZIP" row right
+# under Download; non-zip does not carry it.
+_rows = bot.file_reply_buttons(_zmeta)
+assert _rows[1] == [("📦 Preview inside ZIP", b"zip:p:99:7:0")]
+_flat = [b for row in _rows for b in row]
+assert any("Extract with Unzip" in b[0] for b in _flat)
 _flat = [b for row in bot.file_reply_buttons(
     {**_zmeta, "name": "pack.rar", "mime": None}) for b in row]
-assert not any("Preview Contents" in b[0] for b in _flat)
+assert not any("Preview inside" in b[0] for b in _flat)
+assert any("Extract with Unzip" in b[0] for b in _flat)
 assert bot.is_zip("a.ZIP") and not bot.is_zip("a.rar")
 assert not bot.is_zip("a.apk", "application/vnd.android.package-archive")
 
@@ -1380,6 +1386,86 @@ _vid = str(bot.file_reply_buttons(
      "mime": "video/mp4"}))
 assert "anonn_unzip_bot" not in _vid and "Watch Page" in _vid
 print("differentiation tests passed")
+
+# --- catalog-driven cross-promo + screen polish / Back buttons ---
+_reset()
+# BOTS mirrors Manager catalog.json fields; usernames derive from it.
+for _entry in bot.BOTS:
+    assert {"id", "name", "username", "emoji", "tagline", "status",
+            "category"} <= set(_entry), _entry
+assert len({e["id"] for e in bot.BOTS}) == len(bot.BOTS)
+assert bot.bot_by_id(bot.SELF_BOT_ID)["status"] == "live"
+assert bot.BOT_USERNAME == bot.bot_by_id("file-link")["username"]
+assert bot.UNZIP_BOT_USERNAME == bot.bot_by_id("unzip")["username"]
+# Generic promo: live-only, self excluded (nothing else live yet).
+assert bot.cross_promo_buttons("src_test") == []
+_soon = [b for row in bot.cross_promo_buttons(
+    "src_test", statuses=("live", "soon")) for b in row]
+assert not any(bot.BOT_USERNAME in b[1] for b in _soon)
+assert any("anonn_unzip_bot" in b[1] and "soon" in b[0] for b in _soon)
+# Adding a future bot = one entry; it auto-appears once live.
+_grown = bot.BOTS + [{"id": "guard", "name": "Anonn Guard",
+                      "username": "anonn_guard_bot", "emoji": "🛡️",
+                      "tagline": "Group guard.", "status": "live",
+                      "category": "groups"}]
+_promo = [b for row in bot.cross_promo_buttons("src_test", bots=_grown)
+          for b in row]
+assert _promo == [("🛡️ Guard",
+                   "https://t.me/anonn_guard_bot?start=src_test")]
+# Contextual promo button: emoji + URL from catalog, custom label.
+assert bot.cross_promo_button(
+    "unzip", "src_filelink_archive", label="Extract with Unzip") == (
+    "📦 Extract with Unzip",
+    "https://t.me/anonn_unzip_bot?start=src_filelink_archive")
+
+def _back_count(buttons):
+    return sum(1 for row in (buttons or []) for b in row
+               if b[1] == b"ui:home")
+
+# Every non-home screen carries exactly one Back; start carries none.
+_reset()
+assert _back_count(bot.start_view(42)[1]) == 0
+assert "ZIP? Preview inside" in bot.start_view(42)[0]
+for _view in (bot.help_view(), bot.status_view(42),
+              bot.mylinks_view(42), bot.support_prompt_view()):
+    assert bot.SEP in _view[0]
+    assert _back_count(_view[1]) == 1, _view
+assert _back_count(bot.error_view("x")[1]) == 1
+for _topic in bot.HELP_TOPICS:
+    assert _back_count(bot.help_topic_view(_topic)[1]) == 1, _topic
+# ZIP help topic: steps + catalog cross-promo to Unzip.
+_zt, _zb = bot.help_topic_view("zip")
+assert "Preview inside ZIP" in _zt and "anonn_unzip_bot" in _zt
+assert any("Extract with Unzip" in b[0]
+           and "src_filelink_help_zip" in b[1]
+           for row in _zb for b in row)
+assert any("ZIP preview" in b[0]
+           for row in bot.help_view()[1] for b in row)
+# My Links with entries: Back present, link button names the file.
+bot.record_use(FakeEvent(), "rom.zip", 1024,
+               {"chat_id": 99, "message_id": 7,
+                "mime": "application/zip"})
+_t, _b = bot.mylinks_view(42)
+assert _back_count(_b) == 1
+assert any("rom.zip" in b[0] for row in _b for b in row)
+# Callback screens: Back exactly once (never doubled by the handler);
+# ui:home lands on start with no Back and clears pending prompts.
+for _data in (b"ui:status", b"ui:mylinks", b"ui:help",
+              b"ui:help:zip", b"ui:sendfile", b"ui:support"):
+    _cb = _CB2(_data); asyncio.run(bot.on_callback(_cb))
+    assert _back_count(_cb.buttons) == 1, _data
+bot._support_awaiting[42] = 9999999999
+_cb = _CB2(b"ui:home"); asyncio.run(bot.on_callback(_cb))
+assert "Anonn File Link" in _cb.edited
+assert _back_count(_cb.buttons) == 0
+assert 42 not in bot._support_awaiting
+# Archive hint lines under fresh links.
+assert "Preview inside ZIP" in bot.archive_hint_text(
+    {"name": "a.zip", "mime": "application/zip"})
+assert "Extract with Unzip" in bot.archive_hint_text(
+    {"name": "a.rar", "mime": None})
+assert bot.archive_hint_text({"name": "a.mp4", "mime": "video/mp4"}) == ""
+print("catalog/polish tests passed")
 
 # --- security audit regression tests ---
 _reset()
@@ -1699,6 +1785,9 @@ try:
     bot.STORE["admin_log"] = [{"ts": i, "admin_id": 1, "action": "block",
                                "target": i, "pad": "d" * 30}
                               for i in range(60)]
+    bot.STORE["bot_requests"] = [{"ts": i, "user_id": 42,
+                                  "idea": "r" * 30}
+                                 for i in range(60)]
     _orig = {k: _json3.loads(_json3.dumps(bot.STORE[k]))
              for k in bot.LOG_ARCHIVE_KEYS}
     _fake = _FakeGH()
@@ -2531,3 +2620,417 @@ finally:
     bot._inflight_handlers.clear(); bot._bg_tasks.clear()
     bot._search_awaiting.clear(); bot._zip_search_awaiting.clear()
     _reset()
+
+# --- i18n: 11-language picker, persistence, fallback ---
+def _i18n_labels(buttons):
+    return [b[0] for row in (buttons or []) for b in row]
+
+def _i18n_ev(text):
+    class E:
+        chat_id = 99; sender_id = 42; sender = None
+        is_private = True
+        message = types.SimpleNamespace(
+            id=1, text=text, media=None, file=None)
+        def __init__(self): self.replies = []; self.buttons = None
+        async def reply(self, t, buttons=None):
+            self.replies.append(t); self.buttons = buttons
+    return E()
+_reset()
+assert [c for c, _f, _n in bot.LANGS] == [
+    "en", "es", "hi", "ar", "ru", "pt", "fr", "de", "tr", "id", "ur"]
+assert len({f for _c, f, _n in bot.LANGS}) == 11
+assert all(n for _c, _f, n in bot.LANGS)
+# Every language carries the full key-string set, actually translated
+# (not English copies) for the core strings.
+for _code, _flag, _name in bot.LANGS:
+    assert set(bot.STRINGS[_code]) == set(bot.STRINGS["en"]), _code
+    if _code != "en":
+        for _key in ("welcome", "help_title", "send_file_link",
+                     "my_links", "back", "all_bots", "err_generic",
+                     "topic_getlink", "choose_language"):
+            assert bot.tr(_code, _key) != bot.tr("en", _key), \
+                (_code, _key)
+# Picker: 11 flag+name buttons, 2 per row, ✅ on current, Back last.
+bot.set_lang(42, "es")
+assert bot.STORE["users"]["42"]["lang"] == "es"  # persisted field
+assert bot.lang_of(42) == "es"
+_t, _b = bot.lang_picker_view(42)
+_lang_btns = [b for row in _b for b in row
+              if isinstance(b[1], bytes)
+              and b[1].startswith(b"ui:lang:")]
+assert len(_lang_btns) == 11
+for _code, _flag, _name in bot.LANGS:
+    assert any(_flag in b[0] and _name in b[0]
+               and b[1] == f"ui:lang:{_code}".encode()
+               for b in _lang_btns), _code
+assert [b[0] for b in _lang_btns if "✅" in b[0]] == ["🇪🇸 Español ✅"]
+assert [len(r) for r in _b] == [2, 2, 2, 2, 2, 1, 1]
+assert _b[-1][0][1] == b"ui:home" and "Atrás" in _b[-1][0][0]
+assert "Elige tu idioma" in _t
+# Key strings render in the chosen language (es + ar), not English.
+_t, _b = bot.start_view(42)
+assert "Envía cualquier archivo" in _t
+assert any("Mis enlaces" in x for x in _i18n_labels(_b))
+assert any("Idioma 🇪🇸" in x for x in _i18n_labels(_b))
+assert "¿qué quieres hacer?" in bot.help_view(42)[0]
+bot.set_lang(42, "ar")
+_t, _b = bot.start_view(42)
+assert "أرسل أي ملف" in _t and "Send any file" not in _t
+assert any("روابطي" in x for x in _i18n_labels(_b))
+assert any("اللغة 🇸🇦" in x for x in _i18n_labels(_b))
+assert "ماذا تريد" in bot.help_view(42)[0]
+_t, _b = bot.error_view(bot.tu(42, "err_generic"), uid=42)
+assert "حدث خطأ" in _t
+assert any("رجوع" in x for x in _i18n_labels(_b))
+# Callback flow: ui:lang opens picker; ui:lang:<code> saves + start.
+_cb = _CB2(b"ui:lang"); asyncio.run(bot.on_callback(_cb))
+assert sum(1 for row in _cb.buttons for b in row
+           if b[1].startswith(b"ui:lang:")) == 11
+assert _back_count(_cb.buttons) == 1
+_cb = _CB2(b"ui:lang:fr"); asyncio.run(bot.on_callback(_cb))
+assert bot.lang_of(42) == "fr"
+assert bot.STORE["users"]["42"]["lang"] == "fr"
+assert "Envoyez" in _cb.edited
+# /lang opens the picker; /lang <code> sets it; unknown arg = picker.
+_ev_lang = _i18n_ev("/lang")
+asyncio.run(bot.on_message(_ev_lang))
+assert sum(1 for row in _ev_lang.buttons for b in row
+           if b[1].startswith(b"ui:lang:")) == 11
+_ev_lang = _i18n_ev("/lang de")
+asyncio.run(bot.on_message(_ev_lang))
+assert bot.lang_of(42) == "de" and "Sende jetzt" in _ev_lang.replies[-1]
+_ev_lang = _i18n_ev("/lang xx")
+asyncio.run(bot.on_message(_ev_lang))
+assert bot.lang_of(42) == "de"  # unknown code never clobbers
+assert sum(1 for row in _ev_lang.buttons for b in row
+           if b[1].startswith(b"ui:lang:")) == 11
+# Fallback: unknown language / missing key / unknown stored value.
+assert bot.tr("xx", "help") == bot.tr("en", "help")
+assert bot.tr("es", "no_such_key") == "no_such_key"
+_saved_help = bot.STRINGS["es"].pop("help")
+try:
+    assert bot.tr("es", "help") == bot.tr("en", "help")
+finally:
+    bot.STRINGS["es"]["help"] = _saved_help
+bot.STORE["users"]["9"] = {"lang": "zz"}
+assert bot.lang_of(9) == "en"
+assert "Send any file" in bot.start_view(9)[0]
+assert bot.set_lang(9, "zz") == "en"
+assert bot.STORE["users"]["9"]["lang"] == "en"
+# Existing en/ur preserved.
+_reset()
+assert "Send any file" in bot.start_view(42)[0]
+bot.set_lang(42, "ur")
+assert "کوئی فائل بھیجیں" in bot.start_view(42)[0]
+assert "کوئی فائل بھیجیں" in bot.onboarding_view(42, 1)[0]
+bot.set_lang(42, "es")
+assert "Envía cualquier archivo" in bot.onboarding_view(42, 1)[0]
+_reset()
+print("i18n tests passed")
+
+# --- i18n auto-default: Telegram language_code on first contact ---
+# Mapping: region/script suffixes -> base code, unsupported -> en.
+for _code, _want in (("es-MX", "es"), ("pt-BR", "pt"),
+                     ("en-US", "en"), ("ES", "es"), ("ur_PK", "ur"),
+                     ("hi-IN", "hi"), ("zh-Hans-CN", "en"),
+                     ("xx", "en"), ("", "en"), (None, "en"),
+                     (123, "en")):
+    assert bot.lang_from_telegram_code(_code) == _want, _code
+
+def _lang_ev(text="/start", uid=4242, code="es-MX", via_sender=True):
+    ev = _i18n_ev(text)
+    ev.sender_id = uid
+    ev.get_sender_calls = 0
+    _entity = types.SimpleNamespace(lang_code=code)
+    ev.sender = _entity if via_sender else None
+    async def _get_sender():
+        ev.get_sender_calls += 1
+        return _entity
+    ev.get_sender = _get_sender
+    return ev
+
+def _lang_cb(data, uid=4242, code="es-MX", via_sender=True):
+    cb = _CB2(data, uid=uid)
+    cb.get_sender_calls = 0
+    _entity = types.SimpleNamespace(lang_code=code)
+    cb.sender = _entity if via_sender else None
+    async def _get_sender():
+        cb.get_sender_calls += 1
+        return _entity
+    cb.get_sender = _get_sender
+    return cb
+
+def _lang_file_ev(mid=5, uid=4242, text="", private=True, chat=99,
+                  code="es-MX"):
+    ev = _lang_ev(text, uid=uid, code=code)
+    ev.chat_id = chat; ev.is_private = private
+    ev.message = types.SimpleNamespace(
+        id=mid, text=text, media=object(),
+        file=types.SimpleNamespace(name="x.zip", size=2048,
+                                   mime_type="application/zip"))
+    async def _get_reply():
+        return None
+    ev.get_reply_message = _get_reply
+    return ev
+
+# First-contact message seeds from sender.lang_code before the
+# first screen renders; sender already present = no get_sender.
+_reset()
+_ev_l = _lang_ev()
+asyncio.run(bot.on_message(_ev_l))
+assert bot.STORE["users"]["4242"]["lang"] == "es"
+assert "Envía cualquier archivo" in _ev_l.replies[-1]
+assert _ev_l.get_sender_calls == 0
+# The lang-only record then sends a file without crashing and
+# keeps its language (counters start from zero).
+_ev_l = _lang_file_ev(5, uid=4242)
+asyncio.run(bot.on_message(_ev_l))
+assert "/d/" in _ev_l.replies[-1]
+assert bot.STORE["users"]["4242"]["files"] == 1
+assert bot.lang_of(4242) == "es"
+
+# First contact via get_sender() only (sender not cached yet);
+# later messages never refetch or overwrite, whatever the code.
+_reset()
+_ev_l = _lang_ev(uid=4243, code="pt-BR", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4243) == "pt" and _ev_l.get_sender_calls == 1
+assert "Envie qualquer arquivo" in _ev_l.replies[-1]
+_ev_l = _lang_ev(uid=4243, code="fr-FR", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4243) == "pt" and _ev_l.get_sender_calls == 0
+
+# First-contact callback seeds too (sender entity and get_sender).
+_reset()
+_cb_l = _lang_cb(b"ui:home", uid=4245, code="ar-EG")
+asyncio.run(bot.on_callback(_cb_l))
+assert bot.lang_of(4245) == "ar" and _cb_l.get_sender_calls == 0
+assert "أرسل أي ملف" in _cb_l.edited
+_cb_l = _lang_cb(b"ui:home", uid=4246, code="ru-RU",
+                 via_sender=False)
+asyncio.run(bot.on_callback(_cb_l))
+assert bot.lang_of(4246) == "ru" and _cb_l.get_sender_calls == 1
+
+# Manual picker choice persists and is never overwritten by
+# later messages/callbacks (and costs no get_sender at all).
+_reset()
+bot.set_lang(4244, "fr")
+_ev_l = _lang_ev(uid=4244, code="es-MX", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4244) == "fr" and _ev_l.get_sender_calls == 0
+_cb_l = _lang_cb(b"ui:home", uid=4244, code="pt-BR",
+                 via_sender=False)
+asyncio.run(bot.on_callback(_cb_l))
+assert bot.lang_of(4244) == "fr" and _cb_l.get_sender_calls == 0
+assert "Envoyez" in _cb_l.edited
+# Manual pick in the very first handler still wins over seeding.
+_reset()
+_cb_l = _lang_cb(b"ui:lang:de", uid=4244, code="es-MX")
+asyncio.run(bot.on_callback(_cb_l))
+assert bot.lang_of(4244) == "de"
+_ev_l = _lang_ev("/lang tr", uid=4247, code="es-MX")
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4247) == "tr"
+# Manual pick landing while detection awaits get_sender wins too
+# (seed rechecks under the lock before writing).
+_reset()
+_ev_l = _lang_ev(uid=4255, code="es-MX", via_sender=False)
+_orig_get_sender = _ev_l.get_sender
+async def _racing_get_sender():
+    bot.set_lang(4255, "fr")
+    return await _orig_get_sender()
+_ev_l.get_sender = _racing_get_sender
+assert asyncio.run(bot.ensure_default_lang(_ev_l)) == "fr"
+assert bot.lang_of(4255) == "fr"
+# language_code alias on the sender entity is accepted.
+_ev_l = _lang_ev(uid=4256, code=None)
+_ev_l.sender = types.SimpleNamespace(language_code="ur-PK")
+assert asyncio.run(bot.ensure_default_lang(_ev_l)) == "ur"
+
+# Existing user with no lang field seeds on next contact,
+# keeping their other record fields.
+_reset()
+bot.STORE["users"]["4248"] = {"name": "Ali", "files": 3, "bytes": 10}
+_ev_l = _lang_ev("/help", uid=4248, code="hi-IN")
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4248) == "hi"
+assert bot.STORE["users"]["4248"]["files"] == 3
+assert bot.STORE["users"]["4248"]["name"] == "Ali"
+assert "मदद" in _ev_l.replies[-1]
+# Corrupt stored lang is treated as unset and reseeded.
+bot.STORE["users"]["4248"]["lang"] = "zz"
+_ev_l = _lang_ev("/help", uid=4248, code="de-DE")
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4248) == "de"
+
+# Unsupported Telegram code: English fallback is stored once and
+# sticks (manual picker can still change it any time).
+_reset()
+_ev_l = _lang_ev(uid=4249, code="zh-CN", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert bot.STORE["users"]["4249"]["lang"] == "en"
+_ev_l = _lang_ev(uid=4249, code="es-MX", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4249) == "en" and _ev_l.get_sender_calls == 0
+
+# No code from Telegram: nothing stored, attempt cached so the
+# sender is not refetched per message; retry after the window.
+_reset()
+_ev_l = _lang_ev(uid=4250, code=None, via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert "4250" not in bot.STORE["users"]
+assert _ev_l.get_sender_calls == 1
+_ev_l = _lang_ev(uid=4250, code="es-MX", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert "4250" not in bot.STORE["users"]
+assert _ev_l.get_sender_calls == 0  # cached attempt
+bot._lang_seed_attempted[4250] -= bot._LANG_SEED_RETRY_SECONDS + 1
+_ev_l = _lang_ev(uid=4250, code="es-MX", via_sender=False)
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4250) == "es" and _ev_l.get_sender_calls == 1
+# get_sender failure / missing sender plumbing: no crash, no
+# store, no cache poison (a later message may retry).
+_ev_l = _lang_ev(uid=4251, code="es-MX", via_sender=False)
+async def _boom_sender():
+    raise RuntimeError("nope")
+_ev_l.get_sender = _boom_sender
+assert asyncio.run(bot.ensure_default_lang(_ev_l)) is None
+assert "4251" not in bot.STORE["users"]
+assert 4251 not in bot._lang_seed_attempted
+_ev_l = _i18n_ev("/start"); _ev_l.sender_id = 4251
+assert asyncio.run(bot.ensure_default_lang(_ev_l)) is None
+# Channel/anonymous ids and blocked users are never seeded.
+_ev_l = _lang_ev(uid=-100123, code="es-MX")
+assert asyncio.run(bot.ensure_default_lang(_ev_l)) is None
+assert "-100123" not in bot.STORE["users"]
+bot.STORE["blocked"] = [4252]
+_ev_l = _lang_ev(uid=4252, code="es-MX")
+asyncio.run(bot.on_message(_ev_l))
+assert not _ev_l.replies and "4252" not in bot.STORE["users"]
+
+# Group: ignored chatter never seeds; an acted-on /link does.
+# Inline first contact seeds as well.
+_reset()
+_ev_l = _lang_ev("hello", uid=4253, code="es-MX")
+_ev_l.is_private = False; _ev_l.chat_id = -100
+asyncio.run(bot.on_message(_ev_l))
+assert "4253" not in bot.STORE["users"]
+_ev_l = _lang_file_ev(32, uid=4253, text="/link", private=False,
+                      chat=-100, code="id-ID")
+asyncio.run(bot.on_message(_ev_l))
+assert bot.lang_of(4253) == "id" and "/d/" in _ev_l.replies[-1]
+class _LangInlineEv:
+    sender_id = 4254; text = ""; builder = _Builder()
+    sender = types.SimpleNamespace(lang_code="tr-TR")
+    async def answer(self, results, **kw): self.results = results
+_iev_l = _LangInlineEv(); asyncio.run(bot.on_inline(_iev_l))
+assert bot.lang_of(4254) == "tr" and _iev_l.results
+
+# Seeded lang rides the permanent log, and merging it back never
+# crashes on a lang-only record nor loses the language either way.
+_saved_lang_gh = (bot._gh_log, bot.LOG_TOKEN, bot._log_sha,
+                  dict(bot._archive_counts), bot._log_load_ok)
+try:
+    _fake_lang = _FakeGH()
+    bot._gh_log = _fake_lang; bot.LOG_TOKEN = "test"
+    bot._log_load_ok = True; bot._log_sha = None
+    bot._archive_counts = {}
+    _reset()
+    bot.STORE["users"] = {"6001": {"lang": "es"},
+                          "6002": {"name": "Ali", "files": 5,
+                                   "bytes": 9}}
+    bot._sync_log_once()
+    _payload_l = _json3.loads(_fake_lang.files["log.json"])
+    assert _payload_l["users"]["6001"]["lang"] == "es"
+    _reset()
+    bot.STORE["users"] = {"6001": {"lang": "fr"},
+                          "6002": {"lang": "ur"}}
+    bot._log_sha = None; bot._archive_counts = {}
+    bot.load_log_from_github()
+    assert bot._log_load_ok
+    assert bot.STORE["users"]["6001"]["lang"] == "fr"
+    assert bot.STORE["users"]["6002"]["lang"] == "ur"
+    assert bot.STORE["users"]["6002"]["files"] == 5
+finally:
+    (bot._gh_log, bot.LOG_TOKEN, bot._log_sha,
+     bot._archive_counts, bot._log_load_ok) = _saved_lang_gh
+    _reset()
+print("i18n auto-default tests passed")
+
+
+# --- 💡 Request a Free Bot: bottom button, prompt, save, notify, 1/day ---
+_reset()
+for _view in (bot.start_view(42), bot.help_view(42)):
+    assert len(_view[1][-1]) == 1  # big full-width bottom row
+    assert _view[1][-1][0] == ("💡 Request a Free Bot",
+                               b"ui:request_bot")
+assert _back_count(bot.help_view(42)[1]) == 1  # Back preserved
+# prompt wording + Back/Cancel, localized in every language
+for _code, _flag, _name in bot.LANGS:
+    for _key in ("request_bot", "request_bot_prompt",
+                 "request_bot_done", "request_bot_limit",
+                 "request_bot_cancelled"):
+        assert bot.STRINGS[_code][_key]
+assert "Don't be shy" in bot.tr("en", "request_bot_prompt")
+assert "no guarantee of course" in bot.tr("en", "request_bot_prompt")
+assert bot.tr("en", "request_bot_done") == \
+    "I'll try to make it in time, but no guarantee — it's free 💡"
+bot.set_lang(42, "es")
+assert bot.start_view(42)[1][-1][0][0] == "💡 Pedir un bot gratis"
+assert "No seas tímido" in bot.bot_request_prompt_view(42)[0]
+_reset()
+_cb = _CB2(b"ui:request_bot"); asyncio.run(bot.on_callback(_cb))
+assert "Don't be shy" in _cb.edited
+assert _back_count(_cb.buttons) == 1
+assert any(b[1] == b"ui:cancel" for row in _cb.buttons for b in row)
+assert 42 in bot._bot_request_awaiting
+# submit: saved permanently (store + log payload), owner DM'd, done reply
+class _ReqClient:
+    def __init__(self): self.sent = []
+    async def send_message(self, chat, text, buttons=None):
+        self.sent.append((chat, text))
+bot.ADMIN_IDS = {1}; bot._client = _ReqClient()
+_ev_req = _i18n_ev("a bot that renames files")
+asyncio.run(bot.on_message(_ev_req))
+assert _ev_req.replies[-1] == \
+    "I'll try to make it in time, but no guarantee — it's free 💡"
+assert _back_count(_ev_req.buttons) == 1
+_req = bot.STORE["bot_requests"][-1]
+assert _req["user_id"] == 42
+assert _req["idea"] == "a bot that renames files" and _req["ts"] > 0
+assert bot._log_payload_and_shards()[0]["bot_requests"] == [_req]
+assert bot._client.sent and bot._client.sent[0][0] == 1
+assert "renames files" in bot._client.sent[0][1]
+assert "42" in bot._client.sent[0][1]
+# anti-spam 1/day: second click = limit, no prompt; forced submit blocked
+_cb = _CB2(b"ui:request_bot"); asyncio.run(bot.on_callback(_cb))
+assert "already requested" in _cb.edited
+assert 42 not in bot._bot_request_awaiting
+assert _back_count(_cb.buttons) == 1
+bot._bot_request_awaiting[42] = bot.time.time() + 600
+_ev_req = _i18n_ev("another idea")
+asyncio.run(bot.on_message(_ev_req))
+assert "already requested" in _ev_req.replies[-1]
+assert len(bot.STORE["bot_requests"]) == 1
+# yesterday's request frees today's slot
+bot.STORE["bot_requests"][0]["ts"] -= 86400 + 1
+assert bot.bot_request_recent(42) is None
+# Cancel (button + /cancel) and Back clear the prompt
+_cb = _CB2(b"ui:request_bot"); asyncio.run(bot.on_callback(_cb))
+assert 42 in bot._bot_request_awaiting
+_cb = _CB2(b"ui:cancel"); asyncio.run(bot.on_callback(_cb))
+assert 42 not in bot._bot_request_awaiting
+bot._bot_request_awaiting[42] = bot.time.time() + 600
+_ev_req = _i18n_ev("/cancel"); asyncio.run(bot.on_message(_ev_req))
+assert "cancelled" in _ev_req.replies[-1]
+assert 42 not in bot._bot_request_awaiting
+assert len(bot.STORE["bot_requests"]) == 1
+# prompt survives restart via pending snapshot/restore
+bot._bot_request_awaiting[42] = bot.time.time() + 600
+_snap_req = bot.pending_snapshot()
+bot._bot_request_awaiting.clear()
+bot.STORE["pending"] = _snap_req
+bot.restore_pending()
+assert 42 in bot._bot_request_awaiting
+_reset()
+print("free bot request tests passed")
