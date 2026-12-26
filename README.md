@@ -1,33 +1,33 @@
 # Quil File Link — Telegram File to Direct Link Bot
 
 Send the bot a file on Telegram; it replies with a downloadable direct
-link. The link is served by this same process with an HMAC signature —
-the bot token never appears in it.
+link. **Zero-storage, FileToLink-style:** the file stays on Telegram's
+servers, the bot stores only metadata, and this server streams the file
+from Telegram on demand via **MTProto** (Telethon) when the link is
+opened — with Range support for seeking/resume. No download-then-
+reupload, and no 20 MB Bot API limit: files up to **2 GB** work.
+Links are HMAC-signed; the bot token never appears in them.
 
-Zero third-party dependencies: Python 3.10+ standard library only.
-Optional Claude chat replies to text messages if an Anthropic key is set.
-
-> Limit: the standard Telegram Bot API only lets bots download Telegram
-> attachments up to **20 MB**. For big files, send the bot a direct
-> download URL instead: it downloads server-side and uploads to a
-> **GitHub Release** (up to 2 GB per file), then replies with the
-> GitHub direct link. Needs `GITHUB_TOKEN` (fine-grained PAT with
-> Contents write on the repo) + `GITHUB_REPO=owner/repo`.
-> ⚠️ Assets in a public repo are public to anyone with the link.
+Optional extras: Claude chat replies (`ANTHROPIC_API_KEY`), and URL
+messages uploaded to GitHub Releases (`GITHUB_TOKEN` + `GITHUB_REPO`;
+⚠️ public-repo assets are public to anyone with the link).
 
 ## Setup
 
 1. **Create the bot:** [@BotFather](https://t.me/BotFather) → `/newbot`,
    name it for its function (e.g. *Quil File Link*), copy the token.
-2. **Configure:**
+2. **Get API ID/hash:** [my.telegram.org](https://my.telegram.org) →
+   API development tools → create an app.
+3. **Configure:**
 
    ```bash
    cp .env.example .env   # fill in token + public URL
    ```
 
-3. **Run:**
+4. **Run:**
 
    ```bash
+   pip install -r requirements.txt
    export $(grep -v '^#' .env | xargs)
    python3 bot.py
    ```
@@ -48,6 +48,8 @@ service (long polling for updates + HTTP server for links, one process).
 | Variable | Required | Default |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | yes | — |
+| `TELEGRAM_API_ID` | yes | — |
+| `TELEGRAM_API_HASH` | yes | — |
 | `PUBLIC_BASE_URL` | yes | — |
 | `PORT` | no | `8080` |
 | `LINK_SECRET` | no | derived from token |

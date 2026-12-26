@@ -2,12 +2,16 @@ services:
   - type: web
     name: quil-file-link
     runtime: python
-    buildCommand: "true"
+    buildCommand: pip install -r requirements.txt
     startCommand: python3 bot.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: PUBLIC_BASE_URL
+        sync: false
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
         sync: false
       # Optional: enables Claude chat replies
       - key: ANTHROPIC_API_KEY

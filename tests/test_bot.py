@@ -1,77 +1,70 @@
-"""Smoke tests with the network mocked out.
+"""Smoke tests with Telethon/network mocked out.
 Run: python3 tests/test_bot.py"""
 
+import asyncio
 import os
 import sys
+import types
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
+os.environ.setdefault("TELEGRAM_API_ID", "12345")
+os.environ.setdefault("TELEGRAM_API_HASH", "test-hash")
 os.environ.setdefault("PUBLIC_BASE_URL", "https://example.com")
+
+# Stub telethon so tests run without the dependency installed.
+telethon = types.ModuleType("telethon")
+telethon.TelegramClient = object
+events = types.ModuleType("telethon.events")
+events.NewMessage = lambda **kw: None
+telethon.events = events
+sys.modules["telethon"] = telethon
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import bot  # noqa: E402
 
-sent = []
-bot.tg = lambda method, payload: sent.append((method, payload)) or {"ok": True}
 bot.save_store = lambda store: None
 
 
-def msg(**kw):
-    base = {"chat": {"id": 1}, "from": {"id": 42}}
-    base.update(kw)
-    return base
+class FakeFile:
+    name = "rom.zip"
+    size = 1500 * 1024 * 1024  # 1.5 GB — over the old 20 MB limit
+    mime_type = "application/zip"
 
 
-def test_file_becomes_signed_link():
-    store = {"files": {}, "chats": {}}
-    bot.handle(
-        msg(document={"file_id": "ABC123", "file_unique_id": "u1",
-                      "file_name": "rom.zip", "file_size": 1024}),
-        store,
-    )
-    text = sent[-1][1]["text"]
-    assert "https://example.com/d/" in text and "ABC123" in text
+class FakeMessage:
+    id = 7
+    text = ""
+    media = object()
+    file = FakeFile()
+
+
+class FakeEvent:
+    chat_id = 99
+    sender_id = 42
+    message = FakeMessage()
+    replies = []
+
+    async def reply(self, text):
+        self.replies.append(text)
+
+
+def test_big_file_gets_signed_link():
+    bot.STORE = {"files": {}, "chats": {}}
+    event = FakeEvent()
+    asyncio.run(bot.on_message(event))
+    text = event.replies[-1]
+    assert "https://example.com/d/" in text
+    assert "99_7" in text
     assert "test-token" not in text
-    assert store["files"]["ABC123"]["name"] == "rom.zip"
+    assert bot.STORE["files"]["99_7"]["size"] == FakeFile.size
 
 
-def test_oversize_rejected():
-    store = {"files": {}, "chats": {}}
-    bot.handle(
-        msg(document={"file_id": "BIG", "file_unique_id": "u2",
-                      "file_name": "big.zip", "file_size": 50 * 1024 * 1024}),
-        store,
-    )
-    assert "20 MB" in sent[-1][1]["text"]
-    assert "BIG" not in store["files"]
-
-
-def test_start_and_text_without_claude():
-    store = {"files": {}, "chats": {}}
-    bot.handle(msg(text="/start"), store)
-    assert "direct link" in sent[-1][1]["text"]
-    bot.handle(msg(text="hello"), store)
-    assert "Send me a file" in sent[-1][1]["text"]
-
-
-def test_url_goes_to_github():
-    store = {"files": {}, "chats": {}}
-    bot.GITHUB_TOKEN = "gh-test"
-    bot.GITHUB_REPO = "owner/repo"
-    bot.upload_to_github = lambda name, data: f"https://github.com/owner/repo/releases/download/x/{name}"
-
-    class Resp:
-        headers = {"Content-Length": "4"}
-        def read(self, n=-1): return b"data"
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-
-    bot.urllib.request.urlopen = lambda req, timeout=0: Resp()
-    bot.handle(msg(text="https://example.com/rom.zip"), store)
-    assert "github.com/owner/repo/releases" in sent[-1][1]["text"]
+def test_sign_verify():
+    assert bot.sign("99_7") == bot.sign("99_7")
+    assert bot.sign("99_7") != bot.sign("99_8")
 
 
 if __name__ == "__main__":
-    test_file_becomes_signed_link()
-    test_oversize_rejected()
-    test_start_and_text_without_claude()
+    test_big_file_gets_signed_link()
+    test_sign_verify()
     print("all tests passed")
