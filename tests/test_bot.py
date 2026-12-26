@@ -42,6 +42,7 @@ class FakeMessage:
 class FakeEvent:
     chat_id = 99
     sender_id = 42
+    sender = None
     message = FakeMessage()
     replies = []
 
@@ -77,8 +78,24 @@ def test_sign_verify():
     assert bot.sign("99_7") != bot.sign("99_8")
 
 
+def test_admin_only_and_stats():
+    bot.ADMIN_IDS = {42}
+    bot.STORE = {"files": {}, "chats": {}, "users": {}, "log": []}
+    bot.record_use(FakeEvent(), "rom.zip", 1024)
+    report = bot.admin_report()
+    assert "Users: 1" in report and "rom.zip" in report
+    # non-admin is refused
+    class E(FakeEvent):
+        sender_id = 7
+        message = types.SimpleNamespace(id=1, text="/admin", media=None, file=None)
+        replies = []
+    ev = E(); asyncio.run(bot.on_message(ev))
+    assert "Admin only" in ev.replies[-1]
+
+
 if __name__ == "__main__":
     test_big_file_gets_signed_link()
     test_human_size()
     test_sign_verify()
+    test_admin_only_and_stats()
     print("all tests passed")

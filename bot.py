@@ -57,6 +57,10 @@ MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6")
 ALLOWED = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
+# Owner(s) allowed to use /admin (stats + file log). Set ADMIN_USER_IDS on host.
+ADMIN_IDS = {
+    int(x) for x in os.environ.get("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x
+}
 
 _lock = threading.Lock()
 _client = None
@@ -68,7 +72,7 @@ def load_store():
         with open(DATA_FILE) as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"files": {}, "chats": {}}
+        return {"files": {}, "chats": {}, "users": {}, "log": []}
 
 
 def save_store(store):
@@ -268,6 +272,70 @@ def ask_claude(messages):
 
 # ------------------------------------------------------------ Telegram side
 
+def record_use(event, name, size):
+    """Track who used the bot + log the file (for owner /admin)."""
+    sender = event.sender
+    uname = getattr(sender, "username", None)
+    display = " ".join(filter(None, [
+        getattr(sender, "first_name", None), getattr(sender, "last_name", None)
+    ])) or (f"@{uname}" if uname else str(event.sender_id))
+    now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    with _lock:
+        users = STORE.setdefault("users", {})
+        u = users.setdefault(str(event.sender_id), {
+            "name": display, "username": uname, "files": 0, "bytes": 0,
+            "first": now, "last": now,
+        })
+        u.update(name=display, username=uname, last=now)
+        u["files"] += 1
+        u["bytes"] += size
+        STORE.setdefault("log", []).append({
+            "time": now, "user": display, "username": uname,
+            "user_id": event.sender_id, "file": name, "size": size,
+        })
+        STORE["log"] = STORE["log"][-200:]
+        save_store(STORE)
+    return display, uname
+
+
+def admin_report():
+    users = STORE.get("users", {})
+    log = STORE.get("log", [])
+    total_files = sum(u["files"] for u in users.values())
+    total_bytes = sum(u["bytes"] for u in users.values())
+    lines = [
+        "👑 **Admin — Anonn File Link**",
+        "",
+        f"👥 Users: {len(users)}",
+        f"📂 Files linked: {total_files} ({human_size(total_bytes)})",
+        "",
+        "**Top users:**",
+    ]
+    top = sorted(users.values(), key=lambda u: u["files"], reverse=True)[:10]
+    if top:
+        for u in top:
+            handle = f" (@{u['username']})" if u.get("username") else ""
+            lines.append(
+                f"• {u['name']}{handle} — {u['files']} files, "
+                f"{human_size(u['bytes'])}, last {u['last']}"
+            )
+    else:
+        lines.append("• nobody yet")
+    lines += ["", "**Recent files:**"]
+    if log:
+        for e in log[-15:][::-1]:
+            handle = f" (@{e['username']})" if e.get("username") else ""
+            lines.append(
+                f"• {e['time']} — {e['user']}{handle}: "
+                f"{e['file']} ({human_size(e['size'])})"
+            )
+    else:
+        lines.append("• none yet")
+    lines += ["", "🔸 Stats reset when the free server restarts; "
+              "file alerts in your DM are the permanent log."]
+    return "\n".join(lines)
+
+
 async def on_message(event):
     if ALLOWED and event.sender_id not in ALLOWED:
         await event.reply("Sorry, this bot is private.")
@@ -289,6 +357,19 @@ async def on_message(event):
         if not PUBLIC_BASE_URL:
             await event.reply("PUBLIC_BASE_URL is not set on the server yet.")
             return
+        display, uname = record_use(event, name, size)
+        for admin_id in ADMIN_IDS:
+            if admin_id != event.sender_id:
+                try:
+                    handle = f" (@{uname})" if uname else ""
+                    await _client.send_message(
+                        admin_id,
+                        f"📥 **New file**\n👤 {display}{handle} "
+                        f"(`{event.sender_id}`)\n📂 {name}\n"
+                        f"📦 {human_size(size)}",
+                    )
+                except Exception as e:
+                    print(f"Admin notify error: {e!r}", file=sys.stderr)
         link = direct_link(meta)
         safe_name = name.replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
         await event.reply(
@@ -301,6 +382,12 @@ async def on_message(event):
         )
         return
 
+    if text.startswith("/admin"):
+        if event.sender_id not in ADMIN_IDS:
+            await event.reply("⛔ Admin only.")
+            return
+        await event.reply(admin_report())
+        return
     if text.startswith(("/start", "/help")):
         await event.reply(
             "🔗 **Anonn File Link**\n\n"
