@@ -120,6 +120,27 @@ service (long polling for updates + HTTP server for links, one process).
 | `RSS_WARN_MB` / `RSS_MAX_MB` | no | `450` warn / `0` = never refuse downloads |
 | `RECONNECT_MAX_DELAY` | no | `300` s reconnect-backoff cap |
 | `PENDING_STATE_TTL` | no | `21600` s resume window for pending states |
+| `RATE_LIMIT_FILES` / `RATE_WINDOW_SECONDS` | no | `30` files / `3600` s per user (admins exempt) |
+| `RATE_BURST_LIMIT` / `RATE_BURST_WINDOW_SECONDS` | no | `20` / `60` s anti-spam burst cap (explicit `/batch` exempt) |
+| `BROADCAST_MAX_PER_SEC` | no | `20` (clamped 1–25) |
+| `BROADCAST_FLOOD_MAX_WAITS` | no | `5` FloodWait retries per recipient |
+
+**Landing SEO:** `GET /` is the only indexable page (canonical/OG/Twitter
++ JSON-LD derived from `PUBLIC_BASE_URL`; FAQ on-page). `/robots.txt`
+and `/sitemap.xml` are served too; signed download/watch/playlist and
+password pages carry `noindex,nofollow` and are disallowed in robots.
+
+**Broadcast safety:** compose → audience → preview (count/ETA/duplicate
+warning) → final confirm screen → send. One send per admin at a time
+(double-taps can't double-send), blocked users always excluded,
+FloodWait retries are capped per recipient, and Stop/crash keeps the
+remaining recipients checkpointed — Resume continues exactly where it
+stopped, even after a restart. Every broadcast (incl. text + remaining)
+stays in the permanent log.
+
+**Admin analytics:** the panel shows today (PKT), 7-day sparkline with
+week-over-week %, 30-day actives, top files by downloads/streams, open
+tickets, blocked/revoked counts, failure kinds and the last broadcast.
 
 Never commit real tokens or keys — `.env` and `data.json` are gitignored.
 
@@ -161,7 +182,8 @@ revoke/restore. API: `GET /api/miniapp/me`, `GET /api/miniapp/links?q=&limit=&of
 `POST /api/miniapp/revoke`. Auth is Telegram `initData` HMAC validation
 (`X-Telegram-Init-Data` header); blocked users get 403, and only the
 owner of a link can revoke it. Optional env:
-`MINIAPP_INITDATA_MAX_AGE` (seconds, default 86400).
+`MINIAPP_INITDATA_MAX_AGE` (seconds, default 86400, clamped
+60–86400; invalid values fall back to the default).
 
 Enable it in BotFather: `/mybots` → bot → Bot Settings → Menu Button →
 set URL to `https://<public-domain>/miniapp`.

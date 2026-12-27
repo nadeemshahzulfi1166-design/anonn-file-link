@@ -373,8 +373,11 @@ class _CB2:
 _reset()
 _t, _b = bot.start_view(42)
 assert "Send any file" in _t and "Welcome back" not in _t
-for _need in ("Send a file", "Help", "My Links", "Status", "Support"):
+for _need in ("Send a file", "Help", "My Links", "Status",
+              "🔐 Password Links"):
     assert any(_need in x for x in _labels(_b)), _need
+assert not any(b[1] == b"ui:support" for b in _flat(_b))  # in Help only
+assert ("🔐 Password Links", b"ui:password") in _flat(_b)
 assert not any("Admin Panel" in x for x in _labels(_b))
 bot.record_use(FakeEvent(), "rom.zip", 1024,
                {"chat_id": 99, "message_id": 7, "mime": "application/zip"})
@@ -397,6 +400,9 @@ _t, _b = bot.help_view()
 for _need in ("Get a link", "Batch", "Password", "Expiring",
               "My links", "Groups", "Support", "Terms"):
     assert any(_need in x for x in _labels(_b)), _need
+assert "zip" not in bot.HELP_TOPICS
+assert not any("ZIP" in x for x in _labels(_b))
+assert any(b[1] == b"ui:help:support" for b in _flat(_b))
 for _topic in bot.HELP_TOPICS:
     _tt, _bb = bot.help_topic_view(_topic)
     assert _tt and any("All help" in x for x in _labels(_bb))
@@ -679,6 +685,9 @@ bot._broadcast[1] = {"stage": "audience", "text": "News!",
 _cb = _CB2(b"bc:test", uid=1); asyncio.run(bot.on_callback(_cb))
 assert _bc_sent == [(1, "🧪 **Broadcast test**\n\nNews!")]
 _cb = _CB2(b"bc:confirm", uid=1); asyncio.run(bot.on_callback(_cb))
+assert (42, "News!") not in _bc_sent  # confirm gate: not sent yet
+assert "Send broadcast?" in (_cb.edited or "")
+_cb = _CB2(b"bc:send", uid=1); asyncio.run(bot.on_callback(_cb))
 assert (42, "News!") in _bc_sent
 assert "Broadcast done" in (_cb.edited or "")
 assert bot.STORE["broadcasts"][-1]["sent"] == 1
@@ -1485,17 +1494,20 @@ for _entry in bot.BOTS:
                and "src_filelink_family" in b[1]
                for row in _fb for b in row), _entry
 assert "🟢 live" in _ft and "🕐 soon" in _ft
-assert _fb[-2] == [("💡 Didn't find what you want? Request it free",
-                    b"ui:request_bot")]
+assert _fb[-2] == [("💡 Request a free bot", b"ui:request_bot")]
+assert "Didn't find what you want?" in _ft
+assert "Request it free below" in _ft
 assert _back_count(_fb) == 1
-# ZIP help topic: steps + catalog cross-promo to Unzip.
-_zt, _zb = bot.help_topic_view("zip")
-assert "Preview inside ZIP" in _zt and "anonn_unzip_bot" in _zt
-assert any("Extract with Unzip" in b[0]
-           and "src_filelink_help_zip" in b[1]
-           for row in _zb for b in row)
-assert any("ZIP preview" in b[0]
-           for row in bot.help_view()[1] for b in row)
+# No ZIP topic in Help (list or button); ZIP preview feature stays
+# on the file reply itself.
+assert "zip" not in bot.HELP_TOPICS
+assert not any(b[1] == b"ui:help:zip"
+               for row in bot.help_view()[1] for b in row)
+assert not any("ZIP" in b[0] for row in bot.help_view()[1] for b in row)
+_zip_btns = [b for row in bot.file_reply_buttons(
+    {"chat_id": 99, "message_id": 7, "name": "a.zip", "size": 1,
+     "mime": "application/zip"}) for b in row]
+assert any("Preview inside ZIP" in b[0] for b in _zip_btns)
 # My Links with entries: Back present, link button names the file.
 bot.record_use(FakeEvent(), "rom.zip", 1024,
                {"chat_id": 99, "message_id": 7,
@@ -1506,7 +1518,8 @@ assert any("rom.zip" in b[0] for row in _b for b in row)
 # Callback screens: Back exactly once (never doubled by the handler);
 # ui:home lands on start with no Back and clears pending prompts.
 for _data in (b"ui:status", b"ui:mylinks", b"ui:help", b"ui:family",
-              b"ui:help:zip", b"ui:sendfile", b"ui:support",
+              b"ui:help:password", b"ui:sendfile", b"ui:support",
+              b"ui:password",
               b"ui:top", b"ui:lang", b"ui:request_bot"):
     _cb = _CB2(_data); asyncio.run(bot.on_callback(_cb))
     assert _back_count(_cb.buttons) == 1, _data
@@ -3031,8 +3044,8 @@ print("i18n auto-default tests passed")
 _reset()
 # Renamed tile, full-width, only on the family screen (not start/help).
 assert bot.family_view(42)[1][-2] == [
-    ("💡 Didn't find what you want? Request it free",
-     b"ui:request_bot")]
+    ("💡 Request a free bot", b"ui:request_bot")]
+assert "Didn't find what you want?" in bot.family_view(42)[0]
 for _view in (bot.start_view(42), bot.help_view(42),
               bot.status_view(42), bot.support_prompt_view(42)):
     assert not any(b[1] == b"ui:request_bot"
@@ -3049,8 +3062,8 @@ assert "no guarantee of course" in bot.tr("en", "request_bot_prompt")
 assert bot.tr("en", "request_bot_done") == \
     "I'll try to make it in time, but no guarantee — it's free 💡"
 bot.set_lang(42, "es")
-assert bot.family_view(42)[1][-2][0][0] == \
-    "💡 ¿No encontraste lo que buscas? Pídelo gratis"
+assert bot.family_view(42)[1][-2][0][0] == "💡 Pide un bot gratis"
+assert "¿No encontraste lo que buscas?" in bot.family_view(42)[0]
 assert not any(b[1] == b"ui:request_bot"
                for row in bot.start_view(42)[1] for b in row)
 assert "No seas tímido" in bot.bot_request_prompt_view(42)[0]
@@ -3110,3 +3123,651 @@ bot.restore_pending()
 assert 42 in bot._bot_request_awaiting
 _reset()
 print("free bot request tests passed")
+
+
+# --- UX audit: exactly one Back per screen (0 on root) ---
+_reset()
+bot.record_use(FakeEvent(), "rom.zip", 1024,
+               {"chat_id": 99, "message_id": 7,
+                "mime": "application/zip"})
+def _any_back_count(buttons):
+    # ui:home Backs AND any 🔙-labelled variant (Panel/Users/…)
+    return sum(1 for row in (buttons or []) for b in row
+               if b[1] == b"ui:home" or b[0].startswith("🔙"))
+_zmeta2 = {"chat_id": 99, "message_id": 7, "name": "a.zip",
+           "size": 10, "mime": "application/zip"}
+_zentry = {"name": "x.txt", "dir": False, "size": 3, "comp": 3,
+           "method": 0, "flags": 0, "crc": 0, "offset": 0}
+# Non-root navigation screens: EXACTLY one Back.
+_exactly_one = {
+    "help": bot.help_view(42)[1],
+    "family": bot.family_view(42)[1],
+    "status": bot.status_view(42)[1],
+    "mylinks": bot.mylinks_view(42)[1],
+    "password_links": bot.password_links_view(42)[1],
+    "top": bot.top_view(42)[1],
+    "lang_picker": bot.lang_picker_view(42)[1],
+    "support_prompt": bot.support_prompt_view(42)[1],
+    "bot_request_prompt": bot.bot_request_prompt_view(42)[1],
+    "bot_request_limit": bot.bot_request_limit_view(42)[1],
+    "error": bot.error_view("x", uid=42)[1],
+    "rate_limit": bot.rate_limit_view(42)[1],
+    "batch_summary": bot.batch_summary([_zmeta2])[1],
+    "zip_preview": bot.zip_preview_view(_zmeta2, [_zentry])[1],
+    "zip_entry": bot.zip_entry_view(_zmeta2, _zentry, 0)[1],
+    "admin_home": bot.admin_home()[1],
+    "admin_users": bot.admin_users()[1],
+    "admin_recent": bot.admin_recent()[1],
+    "admin_user": bot.admin_user(42)[1],
+    "admin_file": bot.admin_file(99, 7)[1],
+    "admin_file_missing": bot.admin_file(1, 1)[1],
+    "search_logs": bot.search_logs("rom")[1],
+    "broadcast_compose": bot.broadcast_compose_view()[1],
+    "onboarding_2": bot.onboarding_view(42, 2)[1],
+    "onboarding_3": bot.onboarding_view(42, 3)[1],
+}
+for _topic in bot.HELP_TOPICS:
+    _exactly_one[f"help_topic:{_topic}"] = \
+        bot.help_topic_view(_topic, 42)[1]
+for _name, _btns in _exactly_one.items():
+    assert _any_back_count(_btns) == 1, (_name, _btns)
+# Root/start + transient action cards: ZERO Back (Cancel/Finish/
+# Download are the action, not navigation) — never more than one.
+_at_most_one = {
+    "start": bot.start_view(42)[1],
+    "onboarding_1": bot.onboarding_view(42, 1)[1],
+    "confirm": bot.confirm_view("t", "b", b"x", b"y")[1],
+    "batch_screen": bot.batch_screen([_zmeta2])[1],
+    "broadcast_preview": bot.broadcast_preview_view(42)[1],
+    "file_reply": bot.file_reply_buttons(_zmeta2),
+    "file_reply_expanded": bot.file_reply_buttons(_zmeta2, True),
+    "channel": [bot.channel_buttons(_zmeta2)],
+    "mylinks_empty": bot.mylinks_view(424242)[1],
+    "password_links_empty": bot.password_links_view(424242)[1],
+}
+for _name, _btns in _at_most_one.items():
+    assert _any_back_count(_btns) <= 1, (_name, _btns)
+assert _any_back_count(bot.start_view(42)[1]) == 0
+# Dedupe collapses 🔙 variants too, and strip_back zeroes root.
+_mixed = [[("🔙 Panel", b"adm:home")], [("x", b"ui:x")],
+          [("🔙 Back", b"ui:home")]]
+assert _any_back_count(bot.with_back(_mixed, 42)) == 1
+assert bot.with_back(_mixed, 42)[-1] == [("🔙 Back", b"ui:home")]
+assert _any_back_count(bot.strip_back(_mixed)) == 0
+# Password Links screen wires into the existing opt:pw flow.
+_pt, _pb = bot.password_links_view(42)
+assert "Password Links" in _pt
+assert any(b[1] == b"opt:pw:99:7" for row in _pb for b in row)
+_cb = _CB2(b"ui:password"); asyncio.run(bot.on_callback(_cb))
+assert "Password Links" in _cb.edited
+assert _any_back_count(_cb.buttons) == 1
+assert _cb.buttons[-1][0][1] == b"ui:home"
+_cb = _CB2(b"opt:pw:99:7"); asyncio.run(bot.on_callback(_cb))
+assert 42 in bot._pw_awaiting
+bot._pw_awaiting.clear()
+# Start: Password Links in, Support out (Support lives in Help).
+_start = [b for row in bot.start_view(42)[1] for b in row]
+assert ("🔐 Password Links", b"ui:password") in _start
+assert not any(b[1] == b"ui:support" for b in _start)
+assert any(b[1] == b"ui:help:support"
+           for row in bot.help_view(42)[1] for b in row)
+# Request tile: short in every language, only on family screen.
+for _code, _flag, _name in bot.LANGS:
+    assert bot.STRINGS[_code]["request_bot"].startswith("💡 ")
+    assert len(bot.STRINGS[_code]["request_bot"]) <= 32, _code
+    assert bot.STRINGS[_code]["family_request"]
+    assert bot.STRINGS[_code]["password_links"].startswith("🔐 ")
+assert bot.tr("en", "request_bot") == "💡 Request a free bot"
+_reset()
+print("UX back-audit/password-links tests passed")
+
+# --- SEO landing / robots / sitemap ---
+_h = bot.landing_page("https://example.com")
+assert 'rel="canonical" href="https://example.com/"' in _h
+assert 'property="og:url" content="https://example.com/"' in _h
+assert 'name="robots" content="index,follow"' in _h
+assert "twitter:card" in _h and "application/ld+json" in _h
+assert "FAQPage" in _h and "How it works" in _h
+assert "src_landing" in _h and "force-subscribe" in _h
+assert "canonical" not in bot.landing_page("")  # never guess host
+_r = bot.robots_txt("https://example.com")
+assert "Disallow: /d/" in _r and "Disallow: /w/" in _r
+assert "Sitemap: https://example.com/sitemap.xml" in _r
+assert "Sitemap:" not in bot.robots_txt("")
+_sm = bot.sitemap_xml("https://example.com")
+assert "<loc>https://example.com/</loc>" in _sm
+assert 'content="noindex,nofollow"' in bot.watch_page(
+    {"name": "v.mp4", "mime": "video/mp4"}, "sig", "pay")
+assert 'content="noindex,nofollow"' in bot.playlist_page([])
+assert 'content="noindex,nofollow"' in bot.password_page("x.zip")
+print("SEO tests passed")
+
+# --- rate-limit tuning: burst vs window, quota integrity ---
+_reset()
+_now = bot.time.time()
+bot._rate[42] = [_now - 5] * bot.RATE_BURST_LIMIT
+_ok, _reason, _retry = bot.rate_check(42, _now)
+assert not _ok and _reason == "burst" and 0 < _retry <= 60
+assert "Too fast" in bot.rate_limit_view(
+    42, _now, reason="burst", retry_after=_retry)[0]
+bot._rate[42] = [_now - 600 - i for i in range(bot.RATE_LIMIT)]
+_ok, _reason, _retry = bot.rate_check(42, _now)
+assert not _ok and _reason == "window" and _retry > 0
+bot._rate[42] = [_now - bot.RATE_WINDOW - 1]
+assert bot.rate_hits(42, _now) == [] and 42 not in bot._rate
+assert bot.rate_check(42, _now)[0]
+bot.rate_record(42, _now)
+assert len(bot.rate_hits(42, _now)) == 1
+assert bot.RATE_LIMIT == 30 and bot.RATE_WINDOW == 3600
+assert 0 < bot.RATE_BURST_LIMIT <= bot.RATE_LIMIT
+print("rate-limit tests passed")
+
+# --- admin analytics: 7/30d, WoW, top files, tickets ---
+_reset()
+_today_ts = bot.time.time()
+bot.STORE["users"] = {
+    "42": {"name": "Ali", "files": 3, "bytes": 30,
+           "first_ts": _today_ts - 40 * 86400, "last_ts": _today_ts,
+           "source": "src_landing"},
+    "43": {"name": "Bo", "files": 1, "bytes": 5,
+           "first_ts": _today_ts, "last_ts": _today_ts,
+           "source": "src_share_result"}}
+bot.STORE["log"] = [
+    {"file": "a.zip", "size": 10, "user_id": 42, "chat_id": 1,
+     "message_id": 1, "ts": _today_ts},
+    {"file": "b.zip", "size": 10, "user_id": 43, "chat_id": 1,
+     "message_id": 2, "ts": _today_ts},
+    {"file": "c.zip", "size": 10, "user_id": 42, "chat_id": 1,
+     "message_id": 3, "ts": _today_ts - 86400},
+    {"file": "old.zip", "size": 10, "user_id": 42, "chat_id": 1,
+     "message_id": 4, "ts": _today_ts - 10 * 86400}]
+bot.STORE["counts"] = {"1_1": {"d": 5, "s": 2}, "1_2": {"d": 1, "s": 0}}
+bot.STORE["hits_by_day"] = {
+    bot.pkt_day(_today_ts): {"d": 3, "s": 1},
+    bot.pkt_day(_today_ts - 86400): {"d": 2, "s": 0}}
+bot.STORE["tickets"] = [{"id": "#S-0001", "status": "open"},
+                        {"id": "#S-0002", "status": "answered"}]
+bot.STORE["blocked"] = [99]
+bot.STORE["revoked"] = ["1_9"]
+_st = bot.dashboard_stats(_today_ts)
+assert _st["files_today"] == 2 and _st["users_today"] == 2
+assert _st["new_users_today"] == 1 and _st["returning_today"] == 1
+assert _st["files_7d"] == 3 and _st["users_7d"] == 2
+assert _st["files_prev7d"] == 1 and _st["wow_files_pct"] == 200
+assert _st["files_30d"] == 4 and _st["users_30d"] == 2
+assert _st["downloads_7d"] == 5 and _st["streams_7d"] == 1
+assert _st["top_files"][0]["file"] == "a.zip"
+assert _st["top_files"][0]["total"] == 7
+assert _st["open_tickets"] == 1 and _st["blocked_users"] == 1
+assert _st["revoked_links"] == 1 and len(_st["spark7"]) == 7
+assert _st["total_downloads"] == 6 and _st["total_streams"] == 2
+_t, _b = bot.admin_home()
+assert "Last 7 days" in _t and "30d:" in _t and "Top files" in _t
+assert "a.zip" in _t and "+200% vs prev 7d" in _t
+assert len(_t) < 4096
+print("analytics tests passed")
+
+# --- broadcast safety: confirm gate, resume, dedupe, flood cap ---
+_reset()
+bot.ADMIN_IDS = {1}
+bot.STORE["users"] = {
+    str(u): {"name": f"U{u}", "files": 1, "bytes": 1,
+             "last_ts": bot.time.time()} for u in (42, 43, 44)}
+bot.STORE["blocked"] = [44]
+_bc_sent2 = []
+class _BcClient2:
+    async def send_message(self, uid, text, buttons=None):
+        _bc_sent2.append((uid, text))
+bot._client = _BcClient2()
+bot._broadcast[1] = {"stage": "audience", "text": "Hi!",
+                     "audience": "all"}
+# invalid audience rejected, confirm alone sends nothing
+_cb = _CB2(b"bc:aud:everyone", uid=1); asyncio.run(bot.on_callback(_cb))
+assert bot._broadcast[1]["audience"] == "all"
+_cb = _CB2(b"bc:confirm", uid=1); asyncio.run(bot.on_callback(_cb))
+assert not _bc_sent2 and "Send broadcast?" in (_cb.edited or "")
+assert "2 recipient" in _cb.edited
+assert _any_back_count(_cb.buttons) <= 1
+_cb = _CB2(b"bc:send", uid=1); asyncio.run(bot.on_callback(_cb))
+assert [u for u, _ in _bc_sent2] == [42, 43]  # blocked excluded
+assert 1 not in bot._broadcast
+assert bot.STORE["broadcasts"][-1]["remaining"] == []
+assert bot.STORE["broadcasts"][-1]["text"] == "Hi!"
+# duplicate-text warning on preview/confirm
+bot._broadcast[1] = {"stage": "audience", "text": "Hi!",
+                     "audience": "all"}
+_t, _b = bot.broadcast_preview_view(1)
+assert "Same text" in _t and "ETA" in _t
+bot._broadcast.clear()
+# stopped send: remaining kept, resume sends only the rest
+_sent3 = []
+async def _sender3(uid, msg):
+    _sent3.append(uid)
+    if uid == 43:
+        bot._broadcast_stop.add(1)
+bot._broadcast[1] = {"stage": "sending", "text": "Resume me",
+                     "audience": "all", "remaining": [42, 43, 45]}
+_res = asyncio.run(bot.send_broadcast(
+    1, "Resume me", [42, 43, 43, 45], sender=_sender3, delay=0))
+assert _sent3 == [42, 43]  # deduped audience
+assert _res["stopped"] and _res["remaining"] == [45]
+# pending snapshot/restore preserves the resumable state
+bot._broadcast[1] = {"stage": "stopped", "text": "Resume me",
+                     "audience": "all", "remaining": [45]}
+_snap = bot.pending_snapshot()
+assert _snap["broadcast"]["1"]["remaining"] == [45]
+assert _snap["broadcast"]["1"]["stage"] == "stopped"
+bot._broadcast.clear(); bot._broadcast_stop.clear()
+bot.STORE["pending"] = _snap
+bot.restore_pending()
+assert bot._broadcast[1]["remaining"] == [45]
+assert bot._broadcast[1]["stage"] == "stopped"
+# resume via callback sends only remaining
+_bc_sent2.clear()
+_cb = _CB2(b"bc:confirm", uid=1); asyncio.run(bot.on_callback(_cb))
+assert "Resume broadcast?" in (_cb.edited or "")
+_cb = _CB2(b"bc:resume", uid=1); asyncio.run(bot.on_callback(_cb))
+assert _bc_sent2 == [(45, "Resume me")]
+assert 1 not in bot._broadcast
+# flood-wait cap: endless FloodWait fails that recipient, moves on
+_fw_calls = {"n": 0}
+async def _always_flood(uid, msg):
+    _fw_calls["n"] += 1
+    e = bot.FloodWaitError(); e.seconds = 0; raise e
+async def _no_sleep(s): pass
+_res = asyncio.run(bot.send_broadcast(
+    1, "x", [42], sender=_always_flood, delay=0, sleep=_no_sleep))
+assert _res["failed"] == 1 and _res["sent"] == 0
+assert _fw_calls["n"] == bot.BROADCAST_FLOOD_MAX_WAITS + 1
+assert bot.BROADCAST_DELAY == 1.0 / bot.BROADCAST_MAX_PER_SEC
+assert 1 <= bot.BROADCAST_MAX_PER_SEC <= 25
+bot._client = None; bot.ADMIN_IDS = set(); bot._broadcast.clear()
+bot._broadcast_stop.clear()
+_reset()
+print("broadcast safety tests passed")
+
+# --- SEO routes over real HTTP (status, type, cache) ---
+import http.client as _hc2
+from http.server import ThreadingHTTPServer as _THS2
+_srv2 = _THS2(("127.0.0.1", 0), bot.Handler)
+_thr2 = _threading.Thread(target=_srv2.serve_forever, daemon=True)
+_thr2.start()
+try:
+    for _path, _ctype, _needle in (
+            ("/", "text/html", b"canonical"),
+            ("/robots.txt", "text/plain", b"Disallow: /d/"),
+            ("/sitemap.xml", "application/xml", b"<urlset")):
+        _c = _hc2.HTTPConnection("127.0.0.1", _srv2.server_address[1],
+                                 timeout=10)
+        _c.request("GET", _path)
+        _r = _c.getresponse(); _body = _r.read()
+        assert _r.status == 200, _path
+        assert _ctype in (_r.getheader("Content-Type") or "")
+        assert _needle in _body, _path
+        assert _r.getheader("Cache-Control") == "public, max-age=3600"
+        _c.close()
+finally:
+    _srv2.shutdown(); _srv2.server_close()
+print("SEO HTTP tests passed")
+
+# --- security findings: tombstones, broadcast gate, redaction,
+#     inner-ZIP protection, adm:cf whitelist, initData, password
+#     race, callback fuzz -------------------------------------------
+import base64 as _b64s, contextlib as _ctx, io as _ios
+
+# 1) Tombstone merge: removals beat older synced copies.
+_m, _t = bot._merge_set_with_tombstones(
+    "admins", [], [42], {"42": {"ts": 2000, "present": False}})
+assert _m == [] and _t["42"]["present"] is False  # demote survives
+_m, _t = bot._merge_set_with_tombstones(
+    "admins", [42], [], {"42": {"ts": 1000, "present": False}},
+    {"42": {"ts": 2000, "present": True}})
+assert _m == [42]  # newer re-promote wins
+_m, _ = bot._merge_set_with_tombstones(
+    "blocked", [], [44], {"44": {"ts": 2000, "present": False}})
+assert _m == []  # unblock survives
+_m, _ = bot._merge_set_with_tombstones(
+    "revoked", [], ["99_7"],
+    {"99_7": {"ts": 2000, "present": False}})
+assert _m == []  # restore survives
+_m, _ = bot._merge_set_with_tombstones(
+    "admins", [42], [43])  # legacy: no records -> union
+assert _m == [42, 43]
+_m, _ = bot._merge_set_with_tombstones(
+    "admins", [42], [42],
+    {"42": {"ts": 2000, "present": True}},
+    {"42": {"ts": 2000, "present": False}})
+assert _m == []  # tie: removal wins
+_m, _t = bot._merge_set_with_tombstones(
+    "admins", ["x", -1, 0, True, 42, 2 ** 70], [None, "43"],
+    {"bad": {"ts": 1, "present": False},
+     "44": {"ts": "soon", "present": False},
+     "45": {"ts": float("inf"), "present": False}})
+assert _m == [42, 43] and _t == {}  # malformed dropped, no crash
+# Derived from permanent admin log: latest removal only.
+_derived = bot._tombstones_from_admin_log([
+    {"action": "promote", "target": 42, "ts": 1000},
+    {"action": "demote", "target": 42, "ts": 2000},
+    {"action": "demote", "target": 43, "ts": 1000},
+    {"action": "promote", "target": 43, "ts": 2000},
+    {"action": "block", "target": 44, "ts": 2000},
+    {"action": "revoke", "target": "99_7", "ts": 2000},
+    {"action": "restore", "target": "99_7", "ts": 3000},
+    {"action": "ticket_reply", "target": "#S-1", "ts": 3000},
+    {"action": "demote", "target": "x", "ts": 3000}, "junk"])
+assert _derived["admins"] == {"42": {"ts": 2000.0,
+                                     "present": False}}
+assert _derived["blocked"] == {}  # latest action was an add
+assert _derived["revoked"] == {"99_7": {"ts": 3000.0,
+                                        "present": False}}
+# Full permanent-log load: old synced sets cannot resurrect.
+_reset()
+bot.STORE["admins"] = []
+bot.STORE["blocked"] = []
+bot.STORE["revoked"] = []
+bot.STORE["set_tombstones"] = {
+    "admins": {"42": {"ts": 2000, "present": False}},
+    "blocked": {"44": {"ts": 2000, "present": False}},
+    "revoked": {"99_7": {"ts": 2000, "present": False}}}
+bot.STORE["admin_log"] = [
+    {"action": "demote", "target": 43, "ts": 2000}]  # pre-tombstone
+_saved_gh2 = (bot._gh_log, bot.LOG_TOKEN, bot._log_sha,
+              bot._log_load_ok)
+_saved_payload = {"users": {}, "log": [], "admins": [42, 43],
+                  "blocked": [44], "revoked": ["99_7"],
+                  "counts": {}, "channels": {}, "boots": []}
+bot._gh_log = lambda method, payload=None, filename="log.json": {
+    "sha": "x", "content": _b64s.b64encode(
+        _js.dumps(_saved_payload).encode()).decode()}
+bot.LOG_TOKEN = "test"
+try:
+    bot.load_log_from_github()
+finally:
+    (bot._gh_log, bot.LOG_TOKEN, bot._log_sha,
+     bot._log_load_ok) = _saved_gh2
+assert bot.STORE["admins"] == [] and bot.STORE["blocked"] == []
+assert bot.STORE["revoked"] == []
+_main, _shards, _counts = bot._log_payload_and_shards()
+assert _main["set_tombstones"]["admins"]["42"]["present"] is False
+# Mutations record tombstones (monotonic per member).
+_reset(); bot.ADMIN_IDS = {1}
+bot.STORE["users"] = {"42": {"name": "Ali", "files": 1}}
+asyncio.run(bot.on_callback(_CB2(b"adm:cf:promote:42", uid=1)))
+assert bot.STORE["set_tombstones"]["admins"]["42"]["present"]
+asyncio.run(bot.on_callback(_CB2(b"adm:cf:demote:42", uid=1)))
+_rec = bot.STORE["set_tombstones"]["admins"]["42"]
+assert _rec["present"] is False and 42 not in bot.STORE["admins"]
+bot.ADMIN_IDS = set()
+
+# 2) Broadcast: bc:send/bc:resume only from stage "confirm".
+_reset(); bot.ADMIN_IDS = {1}
+bot.STORE["users"] = {
+    str(u): {"name": f"U{u}", "files": 1, "bytes": 1,
+             "last_ts": bot.time.time()} for u in (42, 43)}
+_bc_sent3 = []
+class _BcClient3:
+    async def send_message(self, uid, text, buttons=None):
+        _bc_sent3.append((uid, text))
+bot._client = _BcClient3()
+for _stage in ("compose", "audience", "preview", "stopped"):
+    bot._broadcast[1] = {"stage": _stage, "text": "Hi!",
+                         "audience": "all"}
+    asyncio.run(bot.on_callback(_CB2(b"bc:send", uid=1)))
+    assert not _bc_sent3, _stage  # never sends pre-confirm
+bot._broadcast[1] = {"stage": "stopped", "text": "Hi!",
+                     "audience": "all", "remaining": [43]}
+asyncio.run(bot.on_callback(_CB2(b"bc:resume", uid=1)))
+assert not _bc_sent3  # stopped alone does not arm resume
+asyncio.run(bot.on_callback(_CB2(b"bc:confirm", uid=1)))
+assert bot._broadcast[1]["stage"] == "confirm"
+asyncio.run(bot.on_callback(_CB2(b"bc:send", uid=1)))
+assert not _bc_sent3  # confirm+remaining: resume, not fresh send
+asyncio.run(bot.on_callback(_CB2(b"bc:preview", uid=1)))
+assert bot._broadcast[1]["stage"] == "preview"  # disarmed again
+asyncio.run(bot.on_callback(_CB2(b"bc:resume", uid=1)))
+assert not _bc_sent3
+asyncio.run(bot.on_callback(_CB2(b"bc:confirm", uid=1)))
+asyncio.run(bot.on_callback(_CB2(b"bc:resume", uid=1)))
+assert _bc_sent3 == [(43, "Hi!")]  # only the remaining recipient
+_bc_sent3.clear()
+bot._broadcast[1] = {"stage": "preview", "text": "Yo",
+                     "audience": "all"}
+asyncio.run(bot.on_callback(_CB2(b"bc:confirm", uid=1)))
+asyncio.run(bot.on_callback(_CB2(b"bc:send", uid=1)))
+assert [u for u, _ in _bc_sent3] == [42, 43]
+bot._client = None; bot.ADMIN_IDS = set(); bot._broadcast.clear()
+
+# 3) Signed links never leak into server logs.
+assert bot._redacted_path("/d/SECRET/PAYLOAD?x=1") == "/d/<redacted>"
+assert bot._redacted_path("/zs/SECRET/PAYLOAD") == "/zs/<redacted>"
+assert bot._redacted_path("/p/SECRET/PAYLOAD/playlist.m3u") \
+    == "/p/<redacted>"
+assert bot._redacted_path("/api/miniapp/me?initData=SECRET") \
+    == "/api/<redacted>"
+assert bot._redacted_path("/") == "/"
+assert bot._redacted_path("/health") == "/health"
+assert bot._redacted_path("/éé/SECRET") == "/<redacted>"
+assert bot._redacted_path(None) == "/<redacted>"
+_h = _fake_handler("/d/SECRETSIG/SECRETPAYLOAD?initData=SECRET2")
+def _explode():
+    raise RuntimeError("route boom")
+_h._handle_get = _explode
+_err = _ios.StringIO()
+with _ctx.redirect_stderr(_err):
+    _h.do_GET()
+assert _h.status == 500
+assert "SECRETSIG" not in _err.getvalue()
+assert "SECRETPAYLOAD" not in _err.getvalue()
+assert "SECRET2" not in _err.getvalue()
+assert "/d/<redacted>" in _err.getvalue()
+
+# 4) Inner-ZIP links carry + enforce parent password/expiry.
+_reset(); bot._pw_attempts.clear()
+_zparent = bot.make_password_meta(
+    {"chat_id": 99, "message_id": 7, "name": "a.zip", "size": 500,
+     "mime": "application/zip"}, "hunter2")
+_zparent = bot.make_expiry_meta(_zparent, 3600)
+_zentry = {"name": "inner.txt", "size": 5, "comp": 5, "method": 0,
+           "offset": 0, "crc": 123, "flags": 0}
+_zinner = bot.zip_inner_meta(_zparent, _zentry, 0)
+assert _zinner["pw_hash"] == _zparent["pw_hash"]
+assert _zinner["pw_salt"] == _zparent["pw_salt"]
+assert _zinner["exp"] == _zparent["exp"]
+_zlink = bot.zip_inner_link(_zparent, _zentry, 0)
+_zpath = _zlink.replace("https://example.com", "")
+_zsig, _zpayload = _zpath.split("/")[2], _zpath.split("/")[3]
+assert bot.decode_link(_zpayload)["pw_hash"]
+_h = _fake_handler(_zpath); _h.do_GET()
+assert _h.status == 401  # password page, not the file
+assert b"Password" in _h.wfile.getvalue()
+_h = _fake_handler(_zpath, {"Content-Length": "14"},
+                   b"password=wrong")
+_h.do_POST(); assert _h.status == 401
+_h = _fake_handler(_zpath, {"Content-Length": "16"},
+                   b"password=hunter2")
+_h.do_POST(); assert _h.status == 303, (
+    _h.status, _h.wfile.getvalue()[:200])
+assert "Set-Cookie" in _h.sent_headers
+_cookie = _h.sent_headers["Set-Cookie"].split(";")[0]
+_h = _fake_handler(_zpath, {"Cookie": _cookie})
+_streamed = []
+_h.stream_file = lambda meta, inline=False, inner=None: \
+    _streamed.append((meta, inline, inner))
+_h.do_GET()
+assert _streamed and _streamed[0][2]["entry_name"] == "inner.txt"
+# Cookie minted for another payload does not unlock this one.
+_h = _fake_handler(_zpath, {"Cookie": f"anonn_pw_{_zsig}="
+                             + bot.sign("pw:other")})
+_h.do_GET(); assert _h.status == 401
+# Expired parent -> expired inner link.
+_zexp = dict(_zparent, exp=int(bot.time.time()) - 10)
+_zexp.pop("pw_hash"); _zexp.pop("pw_salt")
+_h = _fake_handler(bot.zip_inner_link(
+    _zexp, _zentry, 0).replace("https://example.com", ""))
+_h.do_GET(); assert _h.status == 410
+bot._pw_attempts.clear()
+
+# 5) adm:cf whitelist + uid validation (unknown != unblock).
+_reset(); bot.ADMIN_IDS = {1}
+bot.STORE["users"] = {"42": {"name": "Ali", "files": 1}}
+bot.STORE["blocked"] = [42]
+for _bad in (b"adm:cf:unblock:42", b"adm:cf:whatever:42",
+             b"adm:cf:block:-42", b"adm:cf:block:0",
+             b"adm:cf:block:+42", b"adm:cf:block:4_2",
+             "adm:cf:block:٤٢".encode(),
+             b"adm:cf:block:9999999999999999999",
+             b"adm:cf:block:42:extra", b"adm:unblock:-42",
+             b"adm:unblock:0", b"adm:block:-42"):
+    asyncio.run(bot.on_callback(_CB2(_bad, uid=1)))
+    assert bot.STORE["blocked"] == [42], _bad
+    assert not bot.STORE.get("admin_log"), _bad
+asyncio.run(bot.on_callback(_CB2(b"adm:cf:block:1", uid=1)))
+assert 1 not in bot.STORE["blocked"]  # owner cannot be blocked
+asyncio.run(bot.on_callback(_CB2(b"adm:unblock:42", uid=1)))
+assert bot.STORE["blocked"] == []  # the real unblock still works
+assert bot.STORE["set_tombstones"]["blocked"]["42"]["present"] \
+    is False
+bot.ADMIN_IDS = set()
+
+# 6) Mini App initData: clamped age, length cap, bad ids/dates,
+#    replay + forged signature.
+assert 60 <= bot.MINIAPP_INITDATA_MAX_AGE <= 86400
+os.environ["MINIAPP_INITDATA_MAX_AGE"] = "garbage"
+assert bot._env_int("MINIAPP_INITDATA_MAX_AGE", 86400, 60,
+                    86400) == 86400
+os.environ["MINIAPP_INITDATA_MAX_AGE"] = "999999999"
+assert bot._env_int("MINIAPP_INITDATA_MAX_AGE", 86400, 60,
+                    86400) == 86400  # replay window cannot widen
+os.environ["MINIAPP_INITDATA_MAX_AGE"] = "-5"
+assert bot._env_int("MINIAPP_INITDATA_MAX_AGE", 86400, 60,
+                    86400) == 60
+del os.environ["MINIAPP_INITDATA_MAX_AGE"]
+assert bot.validate_init_data(_init_data() + "&pad=" + "x" * 9000) \
+    is None  # oversized
+assert bot.validate_init_data("x" * 9000) is None
+assert bot.validate_init_data(None) is None
+assert bot.validate_init_data(12345) is None
+for _bad_uid in (-1, 0, 2 ** 63, "42", True, 4.2, None):
+    assert bot.validate_init_data(_init_data(uid=_bad_uid)) is None, \
+        _bad_uid
+def _init_raw(auth_date, uid=42):
+    data = {"auth_date": auth_date, "query_id": "AAEtest",
+            "user": _js.dumps({"id": uid, "first_name": "Tester"})}
+    check = "\n".join(f"{k}={data[k]}" for k in sorted(data))
+    secret = _hm.new(b"WebAppData", b"test-token",
+                     _hl.sha256).digest()
+    data["hash"] = _hm.new(secret, check.encode(),
+                           _hl.sha256).hexdigest()
+    return _up.urlencode(data)
+for _bad_date in ("+1700000000", "1700000000.0", "1_700_000_000",
+                  "١٧٠٠٠٠٠٠٠٠", "", "0", "-1", "9999999999999",
+                  " 1700000000"):
+    assert bot.validate_init_data(_init_raw(_bad_date)) is None, \
+        _bad_date
+# Replay: correctly signed but stale / future auth_date.
+assert bot.validate_init_data(
+    _init_raw("1000000"), now=1000000 + 90000) is None
+assert bot.validate_init_data(
+    _init_raw("1000000"), now=1000000 - 10000) is None
+assert bot.validate_init_data(
+    _init_raw("1000000"), now=1000000 + 60)["id"] == 42
+# Forged signature: flip one hash hex digit.
+_good = _init_data()
+_forged = _good[:-1] + ("0" if _good[-1] != "0" else "1")
+assert bot.validate_init_data(_forged) is None
+assert bot.validate_init_data(
+    _init_raw(str(int(_tm.time()))).replace("Tester", "Hacker")) \
+    is None
+
+# 7) Password attempts: atomic check+record under concurrency.
+bot._pw_attempts.clear()
+_results = []
+_barrier = _threading.Barrier(50)
+def _guess():
+    _barrier.wait()
+    _results.append(bot._pw_reserve_attempt("1.2.3.4", "sig"))
+_threads = [_threading.Thread(target=_guess) for _ in range(50)]
+for _th in _threads:
+    _th.start()
+for _th in _threads:
+    _th.join()
+assert _results.count(True) == bot.PW_MAX_ATTEMPTS
+assert _results.count(False) == 50 - bot.PW_MAX_ATTEMPTS
+bot._pw_attempts.clear()
+
+# 8) Callback fuzz: no crash, no failure record, no log churn.
+_reset()
+_fuzz = [
+    b"", b"x" * 65, b"ui:help:" + b"x" * 100, b"\xff\xfe\xfd",
+    "ui:lang:éé".encode(), "ui:lang:🇫🇷".encode(),
+    "opt:more:٩٩:٧".encode(), b"opt:more:99:-7",
+    b"opt:more:0:7", b"opt:more:99:0", b"opt:more:99",
+    b"opt:more:99:7:extra", b"opt:unknown:99:7",
+    b"zip:e:99:7:-1:0", b"zip:p:99:7:9999999",
+    b"my:revoke:99:-7", b"adm:cf:block:-42",
+    b"adm:users:-1", b"adm:users:9999999", b"bc:send:extra",
+    b"sup:reply:#S-0001", b"sup:reply:-1", b"ui:unknown",
+    b"ui:help:../../etc", b"ob:-1", b"ob:999",
+    b"ai:sum:99:7:extra", b"batch:finish:extra",
+    None, 12345, ["ui:help"], {"data": "ui:help"},
+]
+for _bad in _fuzz:
+    _cb = _CB2(_bad, uid=42)
+    asyncio.run(bot.on_callback(_cb))
+    assert _cb.answers, _bad  # answered + dropped
+    assert _cb.edited is None, _bad
+assert bot.STORE.get("failures", 0) == 0
+assert not bot.STORE.get("admin_log")
+assert not bot.STORE.get("users")  # fuzz seeds no language/user
+# Negative / zero / oversized sender ids are dropped silently.
+for _bad_uid in (-1, 0, 2 ** 63, "42", None, True):
+    _cb = _CB2(b"ui:help", uid=_bad_uid)
+    asyncio.run(bot.on_callback(_cb))
+    assert _cb.edited is None
+assert bot.STORE.get("failures", 0) == 0
+# Valid callbacks + languages still work; root has zero Back.
+_cb = _CB2(b"ui:lang:ur", uid=42)
+asyncio.run(bot.on_callback(_cb))
+assert bot.STORE["users"]["42"]["lang"] == "ur"
+_sec_labels = [b[0] for row in (_cb.buttons or []) for b in row]
+assert not any(x.startswith("🔙") for x in _sec_labels)
+_cb = _CB2(b"ui:help", uid=42)
+asyncio.run(bot.on_callback(_cb))
+assert _cb.edited and sum(
+    1 for row in (_cb.buttons or []) for b in row
+    if b[0].startswith("🔙")) == 1
+# _valid_meta bounds.
+_ok_meta = {"chat_id": -100123, "message_id": 7, "name": "x.zip",
+            "size": 10, "mime": "application/zip"}
+assert bot._valid_meta(_ok_meta)
+for _bad_meta in (
+        dict(_ok_meta, chat_id=0), dict(_ok_meta, chat_id=True),
+        dict(_ok_meta, chat_id=2 ** 63),
+        dict(_ok_meta, message_id=-7), dict(_ok_meta, message_id=0),
+        dict(_ok_meta, message_id="7"),
+        dict(_ok_meta, size=-1), dict(_ok_meta, size=True),
+        dict(_ok_meta, size=10 ** 15), dict(_ok_meta, size=1.5),
+        dict(_ok_meta, name="x" * 2000), dict(_ok_meta, name=123),
+        dict(_ok_meta, mime="x" * 500), dict(_ok_meta, mime=123),
+        dict(_ok_meta, pw_hash="not-hex!"),
+        dict(_ok_meta, pw_hash="ab" * 100),
+        dict(_ok_meta, exp=-1), dict(_ok_meta, exp=True),
+        dict(_ok_meta, exp=10 ** 15), dict(_ok_meta, exp="soon"),
+        None, [], "meta", 42):
+    assert not bot._valid_meta(_bad_meta), _bad_meta
+# Forged / tampered signed links are rejected.
+_reset()
+_real = bot.direct_link(_ok_meta).replace("https://example.com", "")
+_h = _fake_handler("/d/" + "0" * 32 + "/abc"); _h.do_GET()
+assert _h.status == 403
+_tampered_path = _real[:-1] + ("A" if _real[-1] != "A" else "B")
+_h = _fake_handler(_tampered_path); _h.do_GET()
+assert _h.status == 403
+_h = _fake_handler(_real.replace("/d/", "/z/", 1)); _h.do_GET()
+assert _h.status == 403  # domain separation: /d/ sig != /z/ sig
+_h = _fake_handler("/p/" + "f" * 32 + "/abc"); _h.do_GET()
+assert _h.status == 403
+_h = _fake_handler("/d/" + "a" * 32 + "/" + "A" * 20000)
+_h.do_GET(); assert _h.status == 403  # oversized payload
+_reset()
+print("security findings + fuzz tests passed")

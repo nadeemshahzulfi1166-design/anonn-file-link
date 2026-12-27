@@ -62,6 +62,7 @@ Optional:
 import asyncio
 import base64
 import hashlib
+import heapq
 import html
 import io
 import ipaddress
@@ -249,28 +250,31 @@ def back_button(uid=None):
     return Button.inline(label, b"ui:home")
 
 def request_bot_button(uid=None):
-    """Big full-width row (All Anonn Bots screen only):
-    💡 Didn't find what you want? Request it free."""
+    """Short full-width tile (All Anonn Bots screen only); the
+    family screen text carries the "Didn't find…" explanation."""
     label = tu(uid, "request_bot") if uid is not None \
-        else "💡 Didn't find what you want? Request it free"
+        else "💡 Request a free bot"
     return [Button.inline(label, b"ui:request_bot")]
 
 def _button_data(b):
     return b[1] if isinstance(b, (list, tuple)) and len(b) > 1 \
         else getattr(b, "data", None)
 
+def _button_label(b):
+    if isinstance(b, (list, tuple)) and b:
+        return b[0] if isinstance(b[0], str) else ""
+    return getattr(b, "text", "") or ""
+
 def _is_back(b):
-    return _button_data(b) in (b"ui:home", "ui:home")
+    """Any Back-looking button: the standard ui:home one, or any
+    🔙-labelled variant a view/handler added (🔙 Panel, 🔙 Users,
+    onboarding's localized Back…). All collapse to one."""
+    return _button_data(b) in (b"ui:home", "ui:home") \
+        or _button_label(b).startswith("🔙")
 
-def with_back(buttons, uid=None):
-    """Exactly ONE Back, always its own last row.
-
-    Global dedupe: every existing Back (ui:home) is stripped from
-    wherever a view put it — own row or crammed beside another
-    button — then one standard Back row is appended. Idempotent,
-    so a view that already carries Back plus the callback handler
-    re-applying with_back can never double it up, and nothing
-    (e.g. a promo tile) can end up below Back."""
+def strip_back(buttons):
+    """Buttons with every Back removed (root/start screens: the
+    one place Back must NOT appear)."""
     rows = []
     for row in (buttons or []):
         # Tolerate a flat single button instead of a row of them.
@@ -282,6 +286,18 @@ def with_back(buttons, uid=None):
         kept = [b for b in row if not _is_back(b)]
         if kept:
             rows.append(kept)
+    return rows
+
+def with_back(buttons, uid=None):
+    """Exactly ONE Back, always its own last row.
+
+    Global dedupe: every existing Back is stripped from wherever
+    a view put it — own row or crammed beside another button —
+    then one standard Back row is appended. Idempotent, so a
+    view that already carries Back plus the callback handler
+    re-applying with_back can never double it up, and nothing
+    (e.g. a promo tile) can end up below Back."""
+    rows = strip_back(buttons)
     rows.append([back_button(uid)])
     return rows
 
@@ -796,11 +812,23 @@ def pending_snapshot(now=None):
     broadcast = {}
     for uid, state in _pending_dict("_broadcast").items():
         if isinstance(state, dict) and state.get("stage") in (
-                "compose", "audience", "preview"):
+                "compose", "audience", "preview", "confirm",
+                "stopped", "sending"):
+            # A send in flight at snapshot time restores as
+            # 'stopped' with its checkpointed remaining list
+            # (persisted every 10 sends): the admin resumes
+            # manually; a hard crash may re-send up to the
+            # last checkpoint window, a clean Stop never does.
+            stage = state["stage"]
+            remaining = []
+            for r in state.get("remaining") or []:
+                if isinstance(r, int) and not isinstance(r, bool):
+                    remaining.append(r)
             broadcast[str(uid)] = {
-                "stage": state["stage"],
+                "stage": "stopped" if stage == "sending" else stage,
                 "text": str(state.get("text", ""))[:3500],
-                "audience": state.get("audience", "all")}
+                "audience": state.get("audience", "all"),
+                "remaining": remaining[:10000]}
     return {"v": 1, "saved_at": now, "batches": batches,
             "pw_awaiting": _triples("_pw_awaiting"),
             "zip_search_awaiting": _triples("_zip_search_awaiting"),
@@ -960,11 +988,19 @@ def restore_pending(now=None):
                 try:
                     if isinstance(state, dict) and state.get(
                             "stage") in ("compose", "audience",
-                                         "preview"):
+                                         "preview", "confirm",
+                                         "stopped", "sending"):
+                        stage = state["stage"]
+                        remaining = [r for r in
+                                     state.get("remaining") or []
+                                     if isinstance(r, int)
+                                     and not isinstance(r, bool)]
                         _pending_dict("_broadcast")[int(uid)] = {
-                            "stage": state["stage"],
+                            "stage": ("stopped" if stage == "sending"
+                                      else stage),
                             "text": str(state.get("text", ""))[:3500],
-                            "audience": state.get("audience", "all")}
+                            "audience": state.get("audience", "all"),
+                            "remaining": remaining[:10000]}
                         counts["broadcast"] += 1
                     else:
                         counts["dropped"] += 1
@@ -1378,7 +1414,7 @@ BOTFATHER_ABOUT = (
     "no expiry. Watch page, playlist/.m3u, revoke & counts.")
 BOT_COMMANDS = (
     ("start", "Send a file, get a direct download + stream link"),
-    ("help", "Tasks by button: batch, ZIP preview, password, channels"),
+    ("help", "Tasks by button: batch, password, channels, support"),
     ("mylinks", "Your links, download counts, revoke/restore"),
     ("batch", "Collect many files → playlist page + .m3u"),
     ("status", "Your links, downloads/streams, rate limit"),
@@ -1420,7 +1456,8 @@ _STORE_SHAPE = (("files", {}), ("chats", {}), ("users", {}),
                 ("log", []), ("admins", []), ("blocked", []),
                 ("revoked", []), ("counts", {}), ("channels", {}),
                 ("tickets", []), ("broadcasts", []), ("ai_log", []),
-                ("admin_log", []), ("boots", []), ("pending", {}))
+                ("admin_log", []), ("boots", []), ("pending", {}),
+                ("set_tombstones", {}))
 
 def load_store():
     """Load data.json; a corrupt file is preserved aside (never
@@ -1459,34 +1496,81 @@ def load_store():
     return data
 
 
+# Save sequencing: snapshots are taken under _lock (cheap 2-level
+# copy), but JSON serialization + write + fsync happen OUTSIDE it, so
+# a multi-MB store no longer blocks every handler/download for the
+# whole write. A sequence number stops an older snapshot that lost
+# the write race from overwriting a newer one; _store_gen is bumped
+# by debounced mutations (hit/failure counts) so a save that started
+# before them cannot clear their dirty flag.
+_save_seq = 0
+_save_written_seq = 0
+_save_write_lock = threading.Lock()
+_store_gen = 0
+
+def _copy2(value):
+    """2-level copy: dicts of dicts/lists and lists of dicts are
+    copied, scalars shared. Enough to serialize a store/payload
+    snapshot outside _lock: every nested record that mutates in
+    place (user, counts, log/ticket entry, channel, day bucket)
+    is copied; deeper structures are treated as immutable."""
+    if isinstance(value, dict):
+        return {k: (dict(v) if isinstance(v, dict)
+                    else list(v) if isinstance(v, list) else v)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [dict(e) if isinstance(e, dict) else e for e in value]
+    return value
+
+def _mark_store_dirty():
+    """Debounced durability for high-frequency counters: flag the
+    store dirty; the watchdog flushes within ~15s, shutdown forces
+    a save, and any other save in between includes the counts.
+    (Permanent-log sync of counts was already debounced 30s.)"""
+    global _store_dirty, _store_gen
+    with _lock:
+        _store_dirty = True
+        _store_gen += 1
+
 def _save_store_impl(store, force=False):
     """Atomic owner-only store write that NEVER raises: disk-full /
     serialization / IO failures log, mark the store dirty for the
     watchdog to retry, and return False — in-memory state (and the
     permanent-log sync from it) carries on. force=True (shutdown)
     writes even below the free-disk reserve."""
-    global _store_dirty
-    # Serialized + owner-only: the store holds user/file metadata,
-    # support tickets and chat history. RLock: callers may hold _lock.
+    global _store_dirty, _save_seq, _save_written_seq
+    # Snapshot under the lock (RLock: callers may hold it), then
+    # serialize + write outside it. Owner-only file: the store
+    # holds user/file metadata, tickets and chat history.
     with _lock:
         if _pending_restored and store is STORE:
             try:
                 store["pending"] = pending_snapshot()
             except Exception as e:
                 _log_exc("pending snapshot on save", e)
-        try:
-            raw = json.dumps(store).encode()
-        except (TypeError, ValueError) as e:
+        snapshot = {k: _copy2(v) for k, v in store.items()} \
+            if isinstance(store, dict) else store
+        _save_seq += 1
+        seq, gen = _save_seq, _store_gen
+    try:
+        raw = json.dumps(snapshot, separators=(",", ":"),
+                         ensure_ascii=False).encode()
+    except (TypeError, ValueError) as e:
+        with _lock:
             _store_dirty = True
-            _log_exc("save_store serialize", e)
-            return False
-        if not force and not disk_ok(len(raw)):
+        _log_exc("save_store serialize", e)
+        return False
+    if not force and not disk_ok(len(raw)):
+        with _lock:
             _store_dirty = True
-            print(f"save_store skipped: disk nearly full "
-                  f"(free={disk_free_bytes()}, need={len(raw)}+reserve)",
-                  file=sys.stderr, flush=True)
-            return False
-        tmp = f"{DATA_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        print(f"save_store skipped: disk nearly full "
+              f"(free={disk_free_bytes()}, need={len(raw)}+reserve)",
+              file=sys.stderr, flush=True)
+        return False
+    tmp = f"{DATA_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with _save_write_lock:
+        if seq < _save_written_seq:
+            return True  # a newer snapshot already landed
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
                          0o600)
@@ -1506,15 +1590,19 @@ def _save_store_impl(store, force=False):
             except OSError:
                 pass
         except OSError as e:
-            _store_dirty = True
+            with _lock:
+                _store_dirty = True
             _log_exc("save_store write", e)
             try:
                 os.remove(tmp)
             except OSError:
                 pass
             return False
-        _store_dirty = False
-        return True
+        _save_written_seq = seq
+    with _lock:
+        if gen == _store_gen and seq == _save_seq:
+            _store_dirty = False
+    return True
 
 
 def save_store(store):
@@ -1523,6 +1611,107 @@ def save_store(store):
 
 STORE = load_store()
 
+# ------------------------------------------- In-memory store indexes
+# The permanent log only grows, so per-request scans over all of it
+# (own stats, my-links, miniapp, admin, inline, ownership checks)
+# get slower forever. These indexes are rebuilt on load / whenever
+# the log list is replaced, extended incrementally on append (the
+# common case: record_use), and validated by list identity + length
+# + prefix tail identity, so a replaced/merged log can never serve
+# stale results. Entries are shared references (read-only for
+# callers); the log itself is never truncated or reordered.
+_idx = {"log_id": None, "len": 0, "tail": None, "by_user": {},
+        "by_file": {}, "ext": Counter(), "search": None}
+_set_cache = {}  # store key -> (fingerprint, frozenset)
+
+def _search_haystack(entry):
+    return "\x00".join((
+        (entry.get("file") or "").lower(),
+        str(entry.get("user_id")),
+        (entry.get("user") or "").lower(),
+        (entry.get("username") or "").lower()))
+
+def _idx_add(entry):
+    if not isinstance(entry, dict):
+        if _idx["search"] is not None:
+            _idx["search"].append("")
+        return
+    _idx["by_user"].setdefault(
+        str(entry.get("user_id")), []).append(entry)
+    _idx["by_file"].setdefault(
+        (str(entry.get("chat_id")), str(entry.get("message_id"))),
+        []).append(entry)
+    name = entry.get("file") or ""
+    ext = (name.rsplit(".", 1)[-1].lower()[:8]
+           if "." in name else "file")
+    _idx["ext"][ext] += 1
+    if _idx["search"] is not None:
+        _idx["search"].append(_search_haystack(entry))
+
+def _log_index():
+    """Validated index over STORE["log"]; see header comment."""
+    with _lock:
+        log = STORE.get("log", [])
+        if not isinstance(log, list):
+            log = []
+        cached = _idx["len"]
+        if (_idx["log_id"] == id(log) and len(log) >= cached
+                and (cached == 0 or (log and log[cached - 1]
+                                     is _idx["tail"]))):
+            start = cached
+        else:
+            _idx.update(log_id=id(log), len=0, tail=None,
+                        by_user={}, by_file={}, ext=Counter(),
+                        search=None)
+            start = 0
+        for entry in log[start:]:
+            _idx_add(entry)
+        _idx["len"] = len(log)
+        _idx["tail"] = log[-1] if log else None
+        return _idx
+
+def _user_log_entries(user_id):
+    """This user's log entries, oldest first (read-only)."""
+    return _log_index()["by_user"].get(str(user_id), ())
+
+def _file_log_entries(chat_id, message_id):
+    """Log entries for one chat/message, oldest first (read-only)."""
+    return _log_index()["by_file"].get(
+        (str(chat_id), str(message_id)), ())
+
+def _latest_user_entries(user_id, limit, need_chat=False):
+    """Newest `limit` entries for a user, newest first, stopping
+    as soon as enough are found (no full-history scan)."""
+    out = []
+    for entry in reversed(_user_log_entries(user_id)):
+        if need_chat and entry.get("chat_id") is None:
+            continue
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
+def _store_set(key):
+    """STORE[key] list as a cached frozenset (revoked / blocked /
+    admins membership was an O(n) list scan per request). Lists
+    are replaced wholesale on change; fingerprint = identity +
+    length + ends, so appends/replacements rebuild the set."""
+    values = STORE.get(key, [])
+    if not isinstance(values, list):
+        return frozenset()
+    fingerprint = (id(values), len(values),
+                   values[0] if values else None,
+                   values[-1] if values else None)
+    cached = _set_cache.get(key)
+    if cached is None or cached[0] != fingerprint:
+        cached = (fingerprint, frozenset(values))
+        _set_cache[key] = cached
+    return cached[1]
+
+def is_blocked(uid):
+    return uid in _store_set("blocked")
+
+
 # ------------------------------------------- Permanent log (private GitHub)
 # Free-server disk wipes on restart; this private repo does not. The log
 # (users + file entries, no file contents) syncs there on every change
@@ -1530,10 +1719,144 @@ STORE = load_store()
 # Contents read/write, no expiration -- so it cannot die on its own.
 
 def is_admin(uid):
-    return uid in ADMIN_IDS or uid in STORE.get("admins", [])
+    return uid in ADMIN_IDS or uid in _store_set("admins")
 
 def all_admins():
-    return ADMIN_IDS | set(STORE.get("admins", []))
+    return ADMIN_IDS | _store_set("admins")
+
+# Timestamped membership records ("tombstones") for the three
+# mutable sets. A plain union merge of admins/blocked/revoked
+# resurrects a demoted admin / unblocked user / restored link
+# whenever the synced copy is older than the removal. Every
+# add AND remove now records {ts, present}; merge takes the
+# newest record per member (removal wins ties), and only
+# members with no record at all fall back to legacy union.
+# Records are kept forever, like every other log here.
+SET_TOMBSTONE_KEYS = ("admins", "blocked", "revoked")
+
+def _tombstone_rec(rec):
+    """(ts, present) for a valid record, else None."""
+    if not isinstance(rec, dict) \
+            or not isinstance(rec.get("present"), bool):
+        return None
+    ts = rec.get("ts")
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+            or ts != ts or ts in (float("inf"), float("-inf")) \
+            or ts < 0:
+        return None
+    return float(ts), rec["present"]
+
+def _record_set_change(key, value, present, ts=None):
+    """Record one admins/blocked/revoked add/remove. Caller
+    saves + syncs. Monotonic per member, so a promote+demote
+    inside one clock tick (or a clock step backwards) still
+    orders correctly."""
+    if key not in SET_TOMBSTONE_KEYS:
+        return None
+    with _lock:
+        all_tombs = STORE.get("set_tombstones")
+        if not isinstance(all_tombs, dict):
+            all_tombs = STORE["set_tombstones"] = {}
+        bucket = all_tombs.get(key)
+        if not isinstance(bucket, dict):
+            bucket = all_tombs[key] = {}
+        now = time.time() if ts is None else float(ts)
+        old = _tombstone_rec(bucket.get(str(value)))
+        if old is not None and now <= old[0]:
+            now = old[0] + 0.001
+        rec = {"ts": now, "present": bool(present)}
+        bucket[str(value)] = rec
+        return rec
+
+def _set_member(key, raw):
+    """Canonical member value for a set, or None if malformed.
+    admins/blocked hold positive user ids; revoked holds
+    '<chat_id>_<message_id>' link keys."""
+    if key in ("admins", "blocked"):
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            value = raw
+        elif isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw):
+            value = int(raw)
+        else:
+            return None
+        return value if 0 < value <= 2 ** 63 - 1 else None
+    if isinstance(raw, str) and re.fullmatch(
+            r"-?[0-9]{1,20}_[0-9]{1,20}", raw):
+        return raw
+    return None
+
+def _merge_set_with_tombstones(key, local_values, saved_values,
+                               *tomb_sources):
+    """(sorted members, merged tombstone bucket) for one set.
+    Newest record per member decides; no record -> legacy union
+    of both lists. Malformed values/records are dropped, never
+    crash the permanent-log load."""
+    members = set()
+    for values in (local_values, saved_values):
+        if isinstance(values, list):
+            for raw in values:
+                member = _set_member(key, raw)
+                if member is not None:
+                    members.add(member)
+    merged = {}
+    for source in tomb_sources:
+        if not isinstance(source, dict):
+            continue
+        for raw, rec in source.items():
+            member = _set_member(key, raw)
+            parsed = _tombstone_rec(rec)
+            if member is None or parsed is None:
+                continue
+            old = _tombstone_rec(merged.get(str(member)))
+            # Newest wins; on a tie the removal wins (fail closed
+            # for admins, fail safe for blocked/revoked).
+            if old is None or parsed[0] > old[0] or (
+                    parsed[0] == old[0] and not parsed[1]):
+                merged[str(member)] = {"ts": parsed[0],
+                                       "present": parsed[1]}
+    for raw, rec in merged.items():
+        member = _set_member(key, raw)
+        if rec["present"]:
+            members.add(member)
+        else:
+            members.discard(member)
+    return sorted(members), merged
+
+_ADMIN_LOG_SET_ACTIONS = {
+    "promote": ("admins", True), "demote": ("admins", False),
+    "block": ("blocked", True), "unblock": ("blocked", False),
+    "revoke": ("revoked", True), "restore": ("revoked", False)}
+
+def _tombstones_from_admin_log(entries):
+    """Removal records derived from the permanent admin log, so
+    a demote/unblock/restore recorded before tombstones existed
+    still beats an older synced set on merge. Only members
+    whose LATEST logged action is a removal are returned:
+    legacy union already preserves additions, and returning
+    every add would bloat the main log payload forever."""
+    out = {key: {} for key in SET_TOMBSTONE_KEYS}
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        mapped = _ADMIN_LOG_SET_ACTIONS.get(entry.get("action"))
+        if mapped is None:
+            continue
+        key, present = mapped
+        member = _set_member(key, entry.get("target"))
+        ts = entry.get("ts")
+        if member is None or not isinstance(ts, (int, float)) \
+                or isinstance(ts, bool) or ts < 0:
+            continue
+        raw = str(member)
+        old = _tombstone_rec(out[key].get(raw))
+        if old is None or ts > old[0] or (ts == old[0]
+                                          and not present):
+            out[key][raw] = {"ts": float(ts), "present": present}
+    return {key: {raw: rec for raw, rec in bucket.items()
+                  if not rec["present"]}
+            for key, bucket in out.items()}
 
 def _record_admin_action(admin_id, action, target=None, detail=None):
     """Append one entry to the retained admin/audit log (never capped,
@@ -1605,16 +1928,32 @@ def _gh_log(method, payload=None, filename="log.json", timeout=30):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
 
+# filename -> (sha256 of raw, verified_at, sha). Stable archive
+# shards were re-GET (full ~850 KB content) on every 30s sync just
+# to confirm they were unchanged; now a shard verified/written by
+# this process is trusted for an hour, then re-verified, so an
+# externally deleted/changed shard is still healed. Bounded.
+_gh_write_cache = {}
+_GH_WRITE_CACHE_TTL = 3600
+
 def _gh_write_file(filename, raw, message):
     """Create/update one repo file. GETs the current sha first (PUT
     needs it for updates); skips the PUT when content is unchanged,
     so stable early archive shards are never rewritten."""
+    digest = hashlib.sha256(raw).hexdigest()
+    cached = _gh_write_cache.get(filename)
+    if cached and cached[0] == digest and \
+            time.time() - cached[1] < _GH_WRITE_CACHE_TTL:
+        return cached[2]
     sha = None
     try:
         current = _gh_log("GET", filename=filename)
         sha = current["sha"]
         try:
             if base64.b64decode(current.get("content") or "") == raw:
+                if len(_gh_write_cache) > 5000:
+                    _gh_write_cache.clear()
+                _gh_write_cache[filename] = (digest, time.time(), sha)
                 return sha
         except Exception:
             pass  # undecodable current content: fall through to PUT
@@ -1625,7 +1964,11 @@ def _gh_write_file(filename, raw, message):
             "content": base64.b64encode(raw).decode()}
     if sha:
         body["sha"] = sha
-    return _gh_log("PUT", body, filename=filename)["content"]["sha"]
+    sha = _gh_log("PUT", body, filename=filename)["content"]["sha"]
+    if len(_gh_write_cache) > 5000:
+        _gh_write_cache.clear()
+    _gh_write_cache[filename] = (digest, time.time(), sha)
+    return sha
 
 def _entry_key(entry):
     return json.dumps(entry, sort_keys=True, default=str)
@@ -1641,10 +1984,11 @@ def _fetch_archive_entries(saved):
     Returns {key: [entries oldest-first]}. Filenames must match the
     strict shard pattern -- anything else is skipped, never fetched,
     so a tampered log.json can't steer the token to another path."""
-    names = []
+    names, seen_names = [], set()
     for name in saved.get("_archives") or []:
         if isinstance(name, str) and _ARCHIVE_RE.match(name):
-            if name not in names:
+            if name not in seen_names:
+                seen_names.add(name)
                 names.append(name)
         else:
             print(f"Ignoring invalid archive name: {name!r}",
@@ -1652,14 +1996,26 @@ def _fetch_archive_entries(saved):
     def _sort_key(name):
         m = _ARCHIVE_RE.match(name)
         return (LOG_ARCHIVE_KEYS.index(m.group(1)), int(m.group(2)))
-    entries = {k: [] for k in LOG_ARCHIVE_KEYS}
-    for name in sorted(names, key=_sort_key):
+    ordered = sorted(names, key=_sort_key)
+    def _fetch_one(name):
         data = _gh_log("GET", filename=name)
         shard = json.loads(base64.b64decode(data["content"]))
         if isinstance(shard, dict):  # tolerate {"entries": [...]}
             shard = shard.get("entries")
         if not isinstance(shard, list):
             raise ValueError(f"archive shard {name} is not a list")
+        return shard
+    if len(ordered) > 1:
+        # Startup blocks on this load: fetch shards concurrently
+        # (bounded), results kept in sorted order.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(
+                max_workers=min(8, len(ordered))) as pool:
+            shards = list(pool.map(_fetch_one, ordered))
+    else:
+        shards = [_fetch_one(name) for name in ordered]
+    entries = {k: [] for k in LOG_ARCHIVE_KEYS}
+    for name, shard in zip(ordered, shards):
         entries[_ARCHIVE_RE.match(name).group(1)].extend(shard)
     return entries
 
@@ -1684,15 +2040,21 @@ def load_log_from_github():
         if not isinstance(saved, dict):
             raise ValueError("permanent log is not an object")
         archived = _fetch_archive_entries(saved)
+        _ek_cache = {}
+        def _ek(entry):
+            key = _ek_cache.get(id(entry))
+            if key is None:
+                key = _ek_cache[id(entry)] = _entry_key(entry)
+            return key
         # Full saved history per list: shards (oldest) + log.json tail,
         # deduped in case an interrupted sync left tail entries that
         # were already archived.
         saved_lists = {}
         for _k in LOG_ARCHIVE_KEYS:
-            _seen = {_entry_key(e) for e in archived[_k]}
+            _seen = {_ek(e) for e in archived[_k]}
             saved_lists[_k] = archived[_k] + [
                 e for e in saved.get(_k, [])
-                if _entry_key(e) not in _seen]
+                if _ek(e) not in _seen]
         with _lock:
             # Merge, never overwrite: local entries not yet synced
             # survive, and nothing is ever truncated.
@@ -1703,17 +2065,17 @@ def load_log_from_github():
                             for e in base
                             if e.get("chat_id") is not None
                             and e.get("message_id") is not None}
-                    _seen = {_entry_key(e) for e in base}
+                    _seen = {_ek(e) for e in base}
                     extra = [e for e in STORE.get(_k, [])
                              if not ((e.get("chat_id"),
                                       e.get("message_id")) in _ids
                                      if e.get("chat_id") is not None
                                      and e.get("message_id") is not None
-                                     else _entry_key(e) in _seen)]
+                                     else _ek(e) in _seen)]
                 else:
-                    _seen = {_entry_key(e) for e in base}
+                    _seen = {_ek(e) for e in base}
                     extra = [e for e in STORE.get(_k, [])
-                             if _entry_key(e) not in _seen]
+                             if _ek(e) not in _seen]
                 STORE[_k] = base + extra
             users = saved.get("users", {})
             if not isinstance(users, dict):
@@ -1748,12 +2110,26 @@ def load_log_from_github():
                         merged["lang"] = u["lang"]
                 users[uid] = merged
             STORE["users"] = users
-            STORE["admins"] = sorted(set(STORE.get("admins", []))
-                                     | set(saved.get("admins", [])))
-            STORE["blocked"] = sorted(set(STORE.get("blocked", []))
-                                      | set(saved.get("blocked", [])))
-            STORE["revoked"] = sorted(set(STORE.get("revoked", []))
-                                      | set(saved.get("revoked", [])))
+            # Membership sets merge by newest tombstone, never
+            # plain union: an older synced copy must not
+            # resurrect a demoted admin / unblocked user /
+            # restored link. The permanent admin log seeds
+            # records for changes made before tombstones.
+            _local_tombs = STORE.get("set_tombstones")
+            _saved_tombs = saved.get("set_tombstones")
+            _derived_tombs = _tombstones_from_admin_log(
+                STORE.get("admin_log", []))
+            _merged_tombs = {}
+            for _k in SET_TOMBSTONE_KEYS:
+                STORE[_k], _merged_tombs[_k] = \
+                    _merge_set_with_tombstones(
+                        _k, STORE.get(_k, []), saved.get(_k, []),
+                        _local_tombs.get(_k)
+                        if isinstance(_local_tombs, dict) else None,
+                        _saved_tombs.get(_k)
+                        if isinstance(_saved_tombs, dict) else None,
+                        _derived_tombs.get(_k))
+            STORE["set_tombstones"] = _merged_tombs
             counts = saved.get("counts", {})
             for key, c in STORE.get("counts", {}).items():
                 old = counts.setdefault(key, {"d": 0, "s": 0})
@@ -1808,28 +2184,47 @@ def load_log_from_github():
     finally:
         _log_loaded.set()
 
+def _shard_chunks(sizes, count):
+    """[(shard_index, start, end)] chunking the first `count`
+    entries (serialized sizes) oldest-first into <=LOG_SYNC_LIMIT
+    shards. Deterministic from the entry prefix, so early shards
+    are byte-stable as history grows."""
+    chunks, chunk_size, index, start = [], 2, 1, 0  # "[]"
+    for i in range(count):
+        size = sizes[i]
+        if i > start and chunk_size + 1 + size > LOG_SYNC_LIMIT:
+            chunks.append((index, start, i))
+            index += 1
+            start, chunk_size = i, 2
+        chunk_size += (1 if i > start else 0) + size
+    if count > start:
+        chunks.append((index, start, count))
+    return chunks
+
+def _shards_from_raws(raws_by_key, counts):
+    """{shard_filename: raw_json_bytes} assembled by joining the
+    pre-serialized entries (identical bytes to dumps of the chunk,
+    without re-serializing every archived entry per sync)."""
+    shards = {}
+    for key in LOG_ARCHIVE_KEYS:
+        raws = raws_by_key.get(key, [])
+        sizes = [len(r) for r in raws]
+        for index, start, end in _shard_chunks(
+                sizes, min(counts.get(key, 0), len(raws))):
+            shards[f"log-archive-{key}-{index:04d}.json"] = \
+                b"[" + b",".join(raws[start:end]) + b"]"
+    return shards
+
 def _chunk_archives(payload, counts):
     """{shard_filename: raw_json_bytes} for the oldest counts[key]
     entries of each list, chunked oldest-first into <=LOG_SYNC_LIMIT
     shards. Deterministic from the entry prefix, so early shards are
     byte-stable as history grows."""
-    shards = {}
-    for key in LOG_ARCHIVE_KEYS:
-        entries = payload.get(key, [])[:counts.get(key, 0)]
-        chunk, chunk_size, index = [], 2, 1  # "[]"
-        for entry in entries:
-            size = len(json.dumps(entry, separators=(",", ":")).encode())
-            if chunk and chunk_size + 1 + size > LOG_SYNC_LIMIT:
-                shards[f"log-archive-{key}-{index:04d}.json"] = \
-                    json.dumps(chunk, separators=(",", ":")).encode()
-                index += 1
-                chunk, chunk_size = [], 2
-            chunk_size += (1 if chunk else 0) + size
-            chunk.append(entry)
-        if chunk:
-            shards[f"log-archive-{key}-{index:04d}.json"] = \
-                json.dumps(chunk, separators=(",", ":")).encode()
-    return shards
+    encode = json.JSONEncoder(separators=(",", ":")).encode
+    raws = {k: [encode(e).encode()
+                for e in payload.get(k, [])[:counts.get(k, 0)]]
+            for k in LOG_ARCHIVE_KEYS}
+    return _shards_from_raws(raws, counts)
 
 def _log_payload_and_shards():
     """(main_payload, shards, counts): full history, split so the
@@ -1837,7 +2232,14 @@ def _log_payload_and_shards():
     entries across all log lists (oldest head first). Already-
     archived counts never shrink. If non-list data alone exceeds
     the limit, every list entry is archived and main is written
-    as-is -- nothing is dropped either way."""
+    as-is -- nothing is dropped either way.
+
+    Single serialization pass: each list entry is dumped once,
+    main's size is computed arithmetically from entry sizes, and
+    shards are assembled from those same bytes. (This used to
+    deep-copy the payload via dumps+loads under _lock, then
+    re-dump every archived entry + chunk + main on each sizing
+    iteration -- seconds of CPU and lock time on a large log.)"""
     with _lock:
         payload = {"users": STORE.get("users", {}),
                    "log": STORE.get("log", []),
@@ -1845,6 +2247,7 @@ def _log_payload_and_shards():
                    "blocked": STORE.get("blocked", []),
                    "counts": STORE.get("counts", {}),
                    "revoked": STORE.get("revoked", []),
+                   "set_tombstones": STORE.get("set_tombstones", {}),
                    "failures": STORE.get("failures", 0),
                    "hits_by_day": STORE.get("hits_by_day", {}),
                    "failures_by_day": STORE.get("failures_by_day", {}),
@@ -1860,35 +2263,65 @@ def _log_payload_and_shards():
                    "pending": pending_snapshot()
                    if _pending_restored
                    else STORE.get("pending", {})}
-        # Snapshot: later appends must not mutate what we serialize.
-        payload = json.loads(json.dumps(payload))
+        # Snapshot: list copies stop later appends leaking in;
+        # 2-level copies stop nested dict mutation (users/counts)
+        # racing the serialization below. Archive entries are
+        # append-only records, shared by reference.
+        payload = {k: (list(v) if k in LOG_ARCHIVE_KEYS
+                       and isinstance(v, list) else _copy2(v))
+                   for k, v in payload.items()}
+    encode = json.JSONEncoder(separators=(",", ":")).encode
+    raws, sizes, prefix = {}, {}, {}
+    for k in LOG_ARCHIVE_KEYS:
+        entries = payload[k] if isinstance(payload[k], list) else []
+        payload[k] = entries
+        raws[k] = [encode(e).encode() for e in entries]
+        sizes[k] = [len(r) for r in raws[k]]
+        running = [0]
+        for size in sizes[k]:
+            running.append(running[-1] + size)
+        prefix[k] = running
     counts = {k: min(_archive_counts.get(k, 0), len(payload[k]))
               for k in LOG_ARCHIVE_KEYS}
-    while True:
-        shards = _chunk_archives(payload, counts)
-        main = dict(payload)
+    base = dict(payload)
+    for k in LOG_ARCHIVE_KEYS:
+        base[k] = []
+    base["_archives"] = []
+    base_size = len(json.dumps(base, separators=(",", ":")).encode())
+    def _main_size():
+        total = base_size
+        names = []
         for k in LOG_ARCHIVE_KEYS:
-            main[k] = payload[k][counts[k]:]
-        main["_archives"] = list(shards)
-        size = len(json.dumps(main, separators=(",", ":")).encode())
-        if size <= LOG_SYNC_LIMIT or all(
-                counts[k] >= len(payload[k]) for k in LOG_ARCHIVE_KEYS):
-            # Fits, or nothing left to archive (non-list data alone
-            # exceeds the limit: main is written as-is, lists are in
-            # shards, nothing dropped).
-            return main, shards, counts
+            tail = len(payload[k]) - counts[k]
+            if tail:
+                total += (prefix[k][-1] - prefix[k][counts[k]]
+                          + tail - 1)  # entry bytes + commas
+            names += [f"log-archive-{k}-{index:04d}.json"
+                      for index, _s, _e in _shard_chunks(
+                          sizes[k], counts[k])]
+        if names:
+            total += sum(len(n) + 2 for n in names) + len(names) - 1
+        return total
+    size = _main_size()
+    while size > LOG_SYNC_LIMIT and any(
+            counts[k] < len(payload[k]) for k in LOG_ARCHIVE_KEYS):
         excess = size - LOG_SYNC_LIMIT
         while excess > 0:
             heads = [(_entry_ts(payload[k][counts[k]]), i, k)
                      for i, k in enumerate(LOG_ARCHIVE_KEYS)
                      if counts[k] < len(payload[k])]
             if not heads:
-                break  # recompute main/shards with the final counts
+                break
             _, _, key = min(heads)
-            entry = payload[key][counts[key]]
+            excess -= sizes[key][counts[key]] + 1
             counts[key] += 1
-            excess -= len(json.dumps(
-                entry, separators=(",", ":")).encode()) + 1
+        size = _main_size()  # exact; shard-name growth is tiny
+    main = dict(payload)
+    for k in LOG_ARCHIVE_KEYS:
+        main[k] = payload[k][counts[k]:]
+    shards = _shards_from_raws(raws, counts)
+    main["_archives"] = list(shards)
+    return main, shards, counts
 
 _sync_dirty = False
 _sync_running = False
@@ -2022,21 +2455,22 @@ def playlist_decode(payload):
     for row in rows[:PLAYLIST_MAX_ITEMS]:
         if not isinstance(row, list) or len(row) < 5:
             continue
-        if not all(isinstance(row[i], int) and not isinstance(row[i], bool)
-                   for i in (0, 1)):
-            continue
-        try:
-            size = max(0, int(row[3] or 0))
-        except (TypeError, ValueError):
+        if not _bounded_int(row[0], -(2 ** 63 - 1), 2 ** 63 - 1) \
+                or row[0] == 0 \
+                or not _bounded_int(row[1], 1, 2 ** 63 - 1) \
+                or not _bounded_int(row[3], 0, 4 * 1024 ** 3):
             continue
         meta = {"chat_id": row[0], "message_id": row[1],
                 "name": str(row[2] or "file")[:200],
-                "size": size,
-                "mime": row[4] if isinstance(row[4], str) else None}
+                "size": row[3],
+                "mime": row[4][:128]
+                if isinstance(row[4], str) else None}
         if len(row) > 5 and isinstance(row[5], dict):
             for k in ("pw_salt", "pw_hash", "exp"):
                 if row[5].get(k):
                     meta[k] = row[5][k]
+        if not _valid_meta(meta):
+            continue
         items.append(meta)
     return items
 
@@ -2085,6 +2519,7 @@ def playlist_page(items):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>🎬 Playlist ({available} files) — Anonn File Link</title>
+<meta name="robots" content="noindex,nofollow">
 <meta property="og:title" content="🎬 Playlist — {available} files, {human_size(total)}">
 <meta property="og:description" content="Download or watch — streams straight from Telegram.">
 <style>body{{font-family:system-ui;background:#0b1020;color:#e8ecff;margin:0;padding:20px}}
@@ -2154,6 +2589,7 @@ def password_page(name, error=""):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>🔐 {safe} — Anonn File Link</title>
+<meta name="robots" content="noindex,nofollow">
 <style>body{{font-family:system-ui;background:#0b1020;color:#e8ecff;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:24px}}
 input{{padding:12px 16px;border-radius:999px;border:1px solid #334;background:#1a2340;color:#e8ecff;font-size:1rem}}
 button{{background:linear-gradient(90deg,#22d3ee,#a78bfa);color:#0b1020;font-weight:700;padding:12px 24px;border-radius:999px;border:0;cursor:pointer}}
@@ -2181,13 +2617,20 @@ def link_key(meta):
     return f"{meta.get('chat_id')}_{meta.get('message_id')}"
 
 def is_revoked(meta):
-    return link_key(meta) in STORE.get("revoked", [])
+    return link_key(meta) in _store_set("revoked")
 
 _count_sync_at = 0.0
 
 # ---------------------------------------------------------- UX helpers
-RATE_LIMIT = 30
-RATE_WINDOW = 3600
+# Rate-limit tuning (env, clamped): sustained cap per window plus
+# a short burst cap so 30 files can't land in one second (each
+# file also forwards an alert to admins). Defaults preserve the
+# old 30/hour behaviour; burst 20/min only bites true spam.
+RATE_LIMIT = _env_int("RATE_LIMIT_FILES", 30, 5, 300)
+RATE_WINDOW = _env_int("RATE_WINDOW_SECONDS", 3600, 300, 86400)
+RATE_BURST_LIMIT = min(RATE_LIMIT,
+                       _env_int("RATE_BURST_LIMIT", 20, 5, 300))
+RATE_BURST_WINDOW = _env_int("RATE_BURST_WINDOW_SECONDS", 60, 10, 3600)
 
 def human_duration(seconds):
     """45s / 2m 30s / 1h 5m / 2d 3h — used for uptime, ETA, resets."""
@@ -2243,9 +2686,28 @@ def pkt_time(value=None, with_date=True):
     fmt = "%Y-%m-%d %H:%M PKT" if with_date else "%H:%M PKT"
     return dt.strftime(fmt)
 
+_pkt_day_cache = (None, 0.0)  # (day string, epoch it stops being today)
+
 def pkt_day(value=None):
+    global _pkt_day_cache
+    if value is None:
+        now = time.time()
+        day, until = _pkt_day_cache
+        if day is not None and now < until:
+            return day
+        dt = pkt_dt(now)
+        day = dt.strftime("%Y-%m-%d") if dt else None
+        # PKT is UTC+5 with no DST: next PKT midnight epoch.
+        until = (int((now + 5 * 3600) // 86400) + 1) * 86400 - 5 * 3600
+        _pkt_day_cache = (day, until)
+        return day
     dt = pkt_dt(value)
     return dt.strftime("%Y-%m-%d") if dt else None
+
+def _pkt_day_num(ts):
+    """PKT calendar-day number for an epoch ts (UTC+5, no DST):
+    pure arithmetic, no datetime/strftime per log entry."""
+    return int((ts + 5 * 3600) // 86400)
 
 def paginate(items, page=0, per_page=8):
     items = list(items)
@@ -2254,14 +2716,18 @@ def paginate(items, page=0, per_page=8):
     return items[page * per_page:(page + 1) * per_page], page, pages
 
 def record_failure(kind="error"):
+    # No synchronous full-store rewrite per failure (it blocked the
+    # caller + every _lock user on serialize+fsync): mark dirty,
+    # watchdog flushes <=15s, shutdown forces, sync as before.
     with _lock:
         STORE["failures"] = STORE.get("failures", 0) + 1
         day = STORE.setdefault("failures_by_day", {}).setdefault(
             pkt_day(), {})
         day[kind] = day.get(kind, 0) + 1
-        save_store(STORE)
+        failures = STORE["failures"]
+    _mark_store_dirty()
     sync_log_async()
-    return STORE["failures"]
+    return failures
 
 def error_view(message, retry=True, uid=None):
     """User-facing error + recovery buttons. Never name internals."""
@@ -2281,15 +2747,57 @@ def confirm_view(title, body, confirm_data, cancel_data,
 
 def rate_hits(user_id, now=None):
     now = time.time() if now is None else now
-    return [t for t in _rate.get(user_id, []) if now - t < RATE_WINDOW]
+    hits = [t for t in _rate.get(user_id, [])
+            if now - t < RATE_WINDOW]
+    if user_id in _rate:      # prune in place: no stale growth
+        if hits:
+            _rate[user_id] = hits
+        else:
+            _rate.pop(user_id, None)
+    return hits
 
 def rate_reset_time(user_id, now=None):
     """Epoch when the oldest hit leaves the window (slot frees)."""
     hits = rate_hits(user_id, now)
     return (min(hits) + RATE_WINDOW) if hits else None
 
-def rate_limit_view(user_id, now=None):
+def rate_check(user_id, now=None):
+    """(allowed, reason, retry_after_seconds). Pure check — the
+    caller appends the hit only when the file is really linked,
+    so setup failures never burn a user's quota. reason is
+    'burst' (too many too fast) or 'window' (sustained cap)."""
     now = time.time() if now is None else now
+    hits = rate_hits(user_id, now)
+    if len(hits) >= RATE_LIMIT:
+        return False, "window", max(1, min(hits) + RATE_WINDOW - now)
+    burst = [t for t in hits if now - t < RATE_BURST_WINDOW]
+    if len(burst) >= RATE_BURST_LIMIT:
+        return False, "burst", max(
+            1, min(burst) + RATE_BURST_WINDOW - now)
+    return True, None, 0
+
+def rate_record(user_id, now=None):
+    now = time.time() if now is None else now
+    hits = rate_hits(user_id, now)
+    hits.append(now)
+    _rate[user_id] = hits
+    global _rate_sweep_at
+    if len(_rate) > 1000 and now - _rate_sweep_at >= 60:
+        _rate_sweep_at = now  # sweep at most once a minute
+        for k in [k for k, v in _rate.items()
+                  if not v or now - v[-1] >= RATE_WINDOW]:
+            _rate.pop(k, None)
+    return hits
+
+def rate_limit_view(user_id, now=None, reason=None, retry_after=None):
+    now = time.time() if now is None else now
+    if reason == "burst":
+        wait = retry_after if retry_after is not None else 60
+        return error_view(
+            f"⏳ **Too fast** — max {RATE_BURST_LIMIT} files per "
+            f"{human_duration(RATE_BURST_WINDOW)}. "
+            f"Try again {human_eta(wait)}.", retry=False,
+            uid=user_id)
     reset = rate_reset_time(user_id, now)
     when = (f" Try again at **{pkt_time(reset, with_date=False)}** "
             f"({human_eta(reset - now)}).") if reset else " Try again soon."
@@ -2300,7 +2808,10 @@ def rate_limit_view(user_id, now=None):
 
 def record_hit(meta, kind):
     """Count a download/stream (kind 'd'/'s'); sync debounced 30s so
-    Range-heavy players don't spam the permanent log."""
+    Range-heavy players don't spam the permanent log. Local save is
+    debounced too (dirty flag -> watchdog flush <=15s, shutdown
+    forces): rewriting+fsyncing the whole store here used to delay
+    every stream start and block all _lock users behind it."""
     global _count_sync_at
     with _lock:
         c = STORE.setdefault("counts", {}).setdefault(
@@ -2308,10 +2819,10 @@ def record_hit(meta, kind):
         c[kind] = c.get(kind, 0) + 1
         day = STORE.setdefault("hits_by_day", {}).setdefault(pkt_day(), {})
         day[kind] = day.get(kind, 0) + 1
-        save_store(STORE)
         due = time.time() - _count_sync_at >= 30
         if due:
             _count_sync_at = time.time()
+    _mark_store_dirty()
     if due:
         sync_log_async()
     return c
@@ -2328,7 +2839,7 @@ def share_bot_url(source="src_share_result"):
                 "a direct download + stream link. No force-subscribe, "
                 "no expiry — watch page, playlist/.m3u, revoke & counts."))
 
-_result_metas = {}  # (chat_id, message_id) -> meta incl. pw/exp variant
+_result_metas = OrderedDict()  # (chat,msg) -> meta, LRU cap 500
 
 def file_reply_buttons(meta, expanded=False):
     """Hierarchy: Download/Watch first, secondary row, the rest
@@ -2336,8 +2847,9 @@ def file_reply_buttons(meta, expanded=False):
     cid, mid = meta.get("chat_id"), meta.get("message_id")
     if cid is not None and mid is not None:
         _result_metas[(str(cid), str(mid))] = dict(meta)
-        if len(_result_metas) > 500:
-            _result_metas.pop(next(iter(_result_metas)))
+        _result_metas.move_to_end((str(cid), str(mid)))
+        while len(_result_metas) > 500:
+            _result_metas.popitem(last=False)
     link = direct_link(meta)
     rows = [[Button.url("⬇️ Download", link)]]
     av = (meta.get("mime") or "").startswith(("video/", "audio/"))
@@ -2415,6 +2927,7 @@ def watch_page(meta, sig, payload):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{name} — Anonn File Link</title>
+<meta name="robots" content="noindex,nofollow">
 <meta property="og:title" content="{name}">
 <meta property="og:description" content="Watch or download — streams straight from Telegram.">
 <style>body{{font-family:system-ui;background:#0b1020;color:#e8ecff;margin:0;padding:20px;text-align:center}}
@@ -2450,25 +2963,122 @@ def file_key(chat_id, message_id):
     return f"{chat_id}_{message_id}"
 
 
-LANDING = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+def landing_page(base=None):
+    """SEO landing (GET /). Canonical/OG URLs derive from
+    PUBLIC_BASE_URL at request time (never a guessed domain);
+    without it those tags are omitted rather than pointing at a
+    wrong host. JSON-LD mirrors the visible FAQ word-for-word in
+    substance — no claims the page itself doesn't make."""
+    base = (PUBLIC_BASE_URL if base is None else base).rstrip("/")
+    canonical = (f'<link rel="canonical" href="{html.escape(base, quote=True)}/">\n'
+                 f'<meta property="og:url" content="{html.escape(base, quote=True)}/">\n'
+                 ) if base else ""
+    faq = [
+        ("How do I turn a Telegram file into a direct link?",
+         "Open @anonn_file_link_bot and send or forward any file up "
+         "to 2 GB. You instantly get a direct download link and a "
+         "stream link — no re-upload, it streams straight from "
+         "Telegram."),
+        ("Do the links expire?",
+         "No. Links do not expire by default. You can optionally "
+         "add a password or an expiry, and revoke a link anytime."),
+        ("Is there a force-subscribe wall?",
+         "No. There is no force-subscribe and no channel you must "
+         "join before using the bot."),
+        ("Can I watch videos or make a playlist?",
+         "Yes. Videos get a watch page (browser, VLC or MX Player), "
+         "and batches get a playlist page plus a .m3u file."),
+    ]
+    ld = {
+        "@context": "https://schema.org",
+        "@graph": [
+            {"@type": "SoftwareApplication",
+             "name": "Anonn File Link",
+             "applicationCategory": "UtilitiesApplication",
+             "operatingSystem": "Telegram",
+             "url": (base + "/") if base else
+                    "https://t.me/anonn_file_link_bot",
+             "description": "Send any Telegram file (up to 2 GB) and "
+                            "get a direct download + stream link "
+                            "instantly. No force-subscribe, no expiry.",
+             "offers": {"@type": "Offer", "price": "0",
+                        "priceCurrency": "USD"}},
+            {"@type": "FAQPage",
+             "mainEntity": [
+                 {"@type": "Question", "name": q,
+                  "acceptedAnswer": {"@type": "Answer", "text": a}}
+                 for q, a in faq]},
+        ],
+    }
+    ld_json = json.dumps(ld).replace("<", "\\u003c")
+    faq_html = "\n".join(
+        f"<details><summary>{html.escape(q)}</summary>"
+        f"<p>{html.escape(a)}</p></details>" for q, a in faq)
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Anonn File Link ⚡ Telegram File to Direct Link &amp; Stream Bot — No Expiry</title>
 <meta name="description" content="Send any Telegram file (≤2 GB), get a direct download + stream link instantly. No force-subscribe, no expiry. Watch page, playlist/.m3u, password, revoke.">
 <meta name="keywords" content="telegram file to link, file to link bot, filetolink, direct download link generator, telegram direct link, stream telegram video, watch telegram video online, telegram playlist m3u, password protected file link, revoke download link, channel download buttons">
+<meta name="robots" content="index,follow">
+<meta name="theme-color" content="#0b1020">
+{canonical}<meta property="og:type" content="website">
+<meta property="og:site_name" content="Anonn File Link">
 <meta property="og:title" content="Anonn File Link ⚡ File to Direct Link &amp; Stream">
 <meta property="og:description" content="Send a file (≤2 GB) → direct download + stream link. No force-subscribe, no expiry. Watch page, playlist/.m3u, password, revoke &amp; counts.">
-<style>body{font-family:system-ui;background:#0b1020;color:#e8ecff;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:24px}a.cta{background:linear-gradient(90deg,#22d3ee,#a78bfa);color:#0b1020;font-weight:700;padding:14px 28px;border-radius:999px;text-decoration:none;display:inline-block;margin-top:18px}h1{font-size:2.2rem;margin:.2em 0}p,li{color:#aab3d6;line-height:1.6}p{max-width:560px}ul{text-align:left;max-width:520px;margin:14px auto 0}</style>
-</head><body><main><div style="font-size:3rem">🔗⬇️</div>
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Anonn File Link ⚡ File to Direct Link &amp; Stream">
+<meta name="twitter:description" content="Send a Telegram file (≤2 GB) → direct download + stream link. No force-subscribe, no expiry.">
+<script type="application/ld+json">{ld_json}</script>
+<style>body{{font-family:system-ui;background:#0b1020;color:#e8ecff;margin:0;text-align:center;padding:24px}}main{{max-width:640px;margin:auto}}a.cta{{background:linear-gradient(90deg,#22d3ee,#a78bfa);color:#0b1020;font-weight:700;padding:14px 28px;border-radius:999px;text-decoration:none;display:inline-block;margin-top:18px}}h1{{font-size:2.2rem;margin:.2em 0}}h2{{font-size:1.25rem;margin:1.6em 0 .4em;text-align:left}}p,li,details{{color:#aab3d6;line-height:1.6}}ul,ol{{text-align:left;max-width:520px;margin:14px auto 0}}details{{text-align:left;max-width:560px;margin:8px auto}}summary{{cursor:pointer;color:#e8ecff;font-weight:600}}footer{{margin-top:32px;color:#aab3d6}}footer a{{color:#22d3ee}}</style>
+</head><body><main>
+<header><div style="font-size:3rem" aria-hidden="true">🔗⬇️</div>
 <h1>Anonn File Link ⚡ File to Direct Link &amp; Stream</h1>
 <p>Send any Telegram file up to 2 GB — get a direct download + stream link instantly. No re-upload: it streams straight from Telegram, resumable.</p>
+<a class="cta" href="https://t.me/anonn_file_link_bot?start=src_landing" rel="noopener">Open @anonn_file_link_bot — just send a file</a></header>
+<section aria-label="Features"><h2>Features</h2>
 <ul>
 <li>🚫 No force-subscribe wall · ⚡ links don’t expire by default</li>
 <li>🎬 Watch page for video (VLC/MX) · 🎵 batch playlist + .m3u</li>
 <li>🔐 Optional password/expiry · 📊 download counts · 🚫 revoke anytime</li>
 <li>📣 Channels: auto Download/Watch buttons · 📂 preview inside a ZIP</li>
-</ul>
-<a class="cta" href="https://t.me/anonn_file_link_bot?start=src_landing">Open @anonn_file_link_bot — just send a file</a>
+</ul></section>
+<section aria-label="How it works"><h2>How it works</h2>
+<ol>
+<li>Open <a href="https://t.me/anonn_file_link_bot?start=src_landing" rel="noopener">@anonn_file_link_bot</a> on Telegram.</li>
+<li>Send or forward any file up to 2 GB.</li>
+<li>Copy your direct download or stream link and share it anywhere.</li>
+</ol></section>
+<section aria-label="Frequently asked questions"><h2>FAQ</h2>
+{faq_html}
+</section>
+<footer>⚡ Anonn File Link — <a href="https://t.me/anonn_file_link_bot?start=src_landing" rel="noopener">@anonn_file_link_bot</a></footer>
 </main></body></html>"""
+
+# Back-compat snapshot (handler re-renders per request so a
+# PUBLIC_BASE_URL set after import is honoured).
+LANDING = landing_page()
+
+def robots_txt(base=None):
+    """Only the landing is indexable; signed file/watch/playlist
+    URLs and API/health stay out of indexes."""
+    base = (PUBLIC_BASE_URL if base is None else base).rstrip("/")
+    lines = ["User-agent: *", "Allow: /$",
+             "Disallow: /d/", "Disallow: /s/", "Disallow: /w/",
+             "Disallow: /p/", "Disallow: /z/", "Disallow: /zs/",
+             "Disallow: /api/", "Disallow: /miniapp",
+             "Disallow: /health"]
+    if base:
+        lines.append(f"Sitemap: {base}/sitemap.xml")
+    return "\n".join(lines) + "\n"
+
+def sitemap_xml(base=None):
+    base = (PUBLIC_BASE_URL if base is None else base).rstrip("/")
+    loc = html.escape((base + "/") if base else "/", quote=False)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/'
+            'sitemap/0.9">\n'
+            f"<url><loc>{loc}</loc><changefreq>weekly</changefreq>"
+            "<priority>1.0</priority></url>\n</urlset>\n")
 
 
 # ---------------------------------------------------------------- HTTP side
@@ -2480,8 +3090,12 @@ LANDING = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 # data-check-string of every field except "hash". No user id is ever
 # trusted from the frontend without a valid signature + fresh auth_date.
 
-MINIAPP_INITDATA_MAX_AGE = int(
-    os.environ.get("MINIAPP_INITDATA_MAX_AGE", "86400"))
+# Clamped like every other env int: garbage falls back to the
+# default instead of crashing at import, and the cap can never
+# be widened past a day (replay window) or set negative/zero.
+MINIAPP_INITDATA_MAX_AGE = _env_int(
+    "MINIAPP_INITDATA_MAX_AGE", 86400, 60, 86400)
+MINIAPP_INITDATA_MAX_LEN = 8192  # chars; real initData is ~1 KB
 MINIAPP_HTML_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "miniapp.html")
 _miniapp_html_cache = None
@@ -2502,9 +3116,11 @@ def miniapp_html():
 def validate_init_data(init_data, bot_token=None, now=None):
     """Validate Telegram WebApp initData. Returns user dict or None.
 
-    Rejects: missing/duplicate keys, bad hash, wrong token, missing or
-    stale/future auth_date, malformed user JSON, non-integer user id."""
-    if not init_data or not isinstance(init_data, str):
+    Rejects: oversized input, missing/duplicate keys, bad hash,
+    wrong token, missing/malformed/stale/future auth_date,
+    malformed user JSON, non-positive or oversized user id."""
+    if not init_data or not isinstance(init_data, str) \
+            or len(init_data) > MINIAPP_INITDATA_MAX_LEN:
         return None
     token = BOT_TOKEN if bot_token is None else bot_token
     if not token:
@@ -2515,7 +3131,7 @@ def validate_init_data(init_data, bot_token=None, now=None):
         return None
     data = dict(pairs)
     given_hash = data.pop("hash", "")
-    if not given_hash:
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", given_hash or ""):
         return None
     check = "\n".join(f"{k}={data[k]}" for k in sorted(data))
     secret = hmac.new(b"WebAppData", token.encode(),
@@ -2523,9 +3139,13 @@ def validate_init_data(init_data, bot_token=None, now=None):
     calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
     if not _ct_equal(calc, given_hash):
         return None
-    try:
-        auth_date = int(data.get("auth_date", ""))
-    except ValueError:
+    # ASCII digits only: int() would also accept "+1", " 1 ",
+    # "1_0" and non-ASCII digits. Bounded length, positive.
+    raw_auth_date = data.get("auth_date", "")
+    if not re.fullmatch(r"[0-9]{1,12}", raw_auth_date or ""):
+        return None
+    auth_date = int(raw_auth_date)
+    if auth_date <= 0:
         return None
     now = time.time() if now is None else now
     if auth_date > now + 300:                # far-future: reject
@@ -2540,6 +3160,14 @@ def validate_init_data(init_data, bot_token=None, now=None):
         uid = user["id"]
     except (ValueError, KeyError, TypeError):
         return None
+    if not 0 < uid <= 2 ** 63 - 1:
+        return None
+    for field in ("first_name", "last_name", "username",
+                  "language_code"):
+        value = user.get(field)
+        if value is not None and (not isinstance(value, str)
+                                  or len(value) > 256):
+            return None
     user["id"] = uid
     return user
 
@@ -2557,7 +3185,7 @@ def _miniapp_auth(handler):
     user = validate_init_data(init_data)
     if not user:
         return None, 401
-    if user["id"] in STORE.get("blocked", []):
+    if is_blocked(user["id"]):
         return None, 403
     return user, None
 
@@ -2628,9 +3256,8 @@ def miniapp_links(user_id, query="", limit=30, offset=0):
     limit = max(1, min(int(limit or 30), 100))
     offset = max(0, int(offset or 0))
     seen, mine = set(), []
-    for e in reversed(STORE.get("log", [])):
-        if str(e.get("user_id")) != str(user_id) \
-                or e.get("chat_id") is None or e.get("message_id") is None:
+    for e in reversed(_user_log_entries(user_id)):
+        if e.get("chat_id") is None or e.get("message_id") is None:
             continue
         key = file_key(e["chat_id"], e["message_id"])
         if key in seen:
@@ -2667,9 +3294,8 @@ def miniapp_links(user_id, query="", limit=30, offset=0):
 def miniapp_set_revoked(user_id, key, revoked):
     """Revoke/restore only a link the caller owns. True if applied."""
     owned = any(
-        str(e.get("user_id")) == str(user_id)
-        and file_key(e.get("chat_id"), e.get("message_id")) == key
-        for e in STORE.get("log", []))
+        file_key(e.get("chat_id"), e.get("message_id")) == key
+        for e in _user_log_entries(user_id))
     if not owned:
         return False
     with _lock:
@@ -2679,6 +3305,7 @@ def miniapp_set_revoked(user_id, key, revoked):
         else:
             current.discard(key)
         STORE["revoked"] = sorted(current)
+        _record_set_change("revoked", key, revoked)
         _record_admin_action(user_id, "revoke" if revoked else "restore",
                              target=key, detail="miniapp")
         save_store(STORE)
@@ -3009,6 +3636,9 @@ async def resolve_message(meta, force=False):
     if task is None or task.done():
         task = asyncio.ensure_future(_resolve_message_fresh(meta))
         _meta_inflight[key] = task
+        task.add_done_callback(
+            lambda t, k=key: _meta_inflight.pop(k, None)
+            if _meta_inflight.get(k) is t else None)
     try:
         return await asyncio.shield(task), False
     finally:
@@ -3368,6 +3998,9 @@ async def zip_fetch_entries(meta, force=False):
         task = asyncio.ensure_future(
             _zip_fetch_entries_fresh(meta, key, size))
         _zip_inflight[key] = task
+        task.add_done_callback(
+            lambda t, k=key: _zip_inflight.pop(k, None)
+            if _zip_inflight.get(k) is t else None)
     try:
         return await asyncio.shield(task)
     finally:
@@ -3410,15 +4043,22 @@ def zip_inner_meta(meta, entry, index):
     """Stateless signed-link payload for one inner file: everything
     the /z/ handler needs to Range-read + inflate it, no cache."""
     name = safe_filename(entry["name"].rstrip("/"))
-    return {"chat_id": meta.get("chat_id"),
-            "message_id": meta.get("message_id"),
-            "name": name, "size": entry["size"],
-            "mime": mimetypes.guess_type(name)[0],
-            "zip_name": meta.get("name"), "zip_size": meta.get("size"),
-            "entry_name": entry["name"], "entry_index": index,
-            "z_off": entry["offset"], "z_comp": entry["comp"],
-            "z_method": entry["method"], "z_crc": entry["crc"],
-            "z_flags": entry["flags"]}
+    inner = {"chat_id": meta.get("chat_id"),
+             "message_id": meta.get("message_id"),
+             "name": name, "size": entry["size"],
+             "mime": mimetypes.guess_type(name)[0],
+             "zip_name": meta.get("name"), "zip_size": meta.get("size"),
+             "entry_name": entry["name"], "entry_index": index,
+             "z_off": entry["offset"], "z_comp": entry["comp"],
+             "z_method": entry["method"], "z_crc": entry["crc"],
+             "z_flags": entry["flags"]}
+    # A password/expiry variant of the parent link must protect
+    # its inner files too — never mint an unprotected inner link
+    # out of a protected parent.
+    for key in ("pw_salt", "pw_hash", "exp"):
+        if meta.get(key):
+            inner[key] = meta[key]
+    return inner
 
 def zip_inner_link(meta, entry, index, stream=False):
     payload = base64.urlsafe_b64encode(json.dumps(
@@ -3672,17 +4312,24 @@ _pw_attempts = {}
 _pw_lock = threading.Lock()
 
 def _pw_attempts_prune(now):
+    """Bounded: drop expired entries; if still over the cap (many
+    distinct attackers inside one window), evict oldest-inserted."""
     if len(_pw_attempts) > 10000:
         for key in [k for k, v in _pw_attempts.items()
                     if not v or now - v[-1] >= PW_WINDOW]:
             _pw_attempts.pop(key, None)
+        while len(_pw_attempts) > 10000:
+            _pw_attempts.pop(next(iter(_pw_attempts)), None)
 
 def _pw_allowed(ip, sig, now=None):
     now = time.time() if now is None else now
     with _pw_lock:
         hits = [t for t in _pw_attempts.get((ip, sig), [])
                 if now - t < PW_WINDOW]
-        _pw_attempts[(ip, sig)] = hits
+        if hits:  # never create an entry for a clean (ip, sig)
+            _pw_attempts[(ip, sig)] = hits
+        else:
+            _pw_attempts.pop((ip, sig), None)
         return len(hits) < PW_MAX_ATTEMPTS
 
 def _pw_record_failure(ip, sig, now=None):
@@ -3692,24 +4339,95 @@ def _pw_record_failure(ip, sig, now=None):
         hits = [t for t in _pw_attempts.get((ip, sig), [])
                 if now - t < PW_WINDOW]
         hits.append(now)
+        _pw_attempts.pop((ip, sig), None)  # refresh eviction order
         _pw_attempts[(ip, sig)] = hits
 
 def _pw_clear(ip, sig):
     with _pw_lock:
         _pw_attempts.pop((ip, sig), None)
 
+def _pw_reserve_attempt(ip, sig, now=None):
+    """Atomic check+record for one password guess. The attempt
+    is recorded BEFORE verification under the same lock hold
+    that checks the cap, so parallel guesses can never slip
+    past PW_MAX_ATTEMPTS between a separate check and record.
+    A correct guess clears the slate via _pw_clear; a wrong
+    one simply leaves its reservation as the failure record."""
+    now = time.time() if now is None else now
+    with _pw_lock:
+        _pw_attempts_prune(now)
+        hits = [t for t in _pw_attempts.get((ip, sig), [])
+                if now - t < PW_WINDOW]
+        if len(hits) >= PW_MAX_ATTEMPTS:
+            if hits:
+                _pw_attempts[(ip, sig)] = hits
+            return False
+        hits.append(now)
+        _pw_attempts.pop((ip, sig), None)  # refresh eviction order
+        _pw_attempts[(ip, sig)] = hits
+        return True
+
+def _bounded_int(value, lo, hi):
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and lo <= value <= hi)
+
 def _valid_meta(meta):
-    """Signed payloads are bot-generated, but validate shape anyway so
-    a malformed payload can never crash a handler thread."""
-    return (isinstance(meta, dict)
-            and isinstance(meta.get("chat_id"), int)
-            and not isinstance(meta.get("chat_id"), bool)
-            and isinstance(meta.get("message_id"), int)
-            and not isinstance(meta.get("message_id"), bool)
-            and isinstance(meta.get("size") or 0, int)
-            and (meta.get("size") or 0) >= 0
-            and isinstance(meta.get("name") or "file", str)
-            and isinstance(meta.get("mime") or "", str))
+    """Signed payloads are bot-generated, but validate shape and
+    bounds anyway so a malformed payload can never crash a
+    handler thread or name an impossible chat/message/size."""
+    if not isinstance(meta, dict):
+        return False
+    if not _bounded_int(meta.get("chat_id"), -(2 ** 63 - 1),
+                        2 ** 63 - 1) or meta.get("chat_id") == 0:
+        return False
+    if not _bounded_int(meta.get("message_id"), 1, 2 ** 63 - 1):
+        return False
+    size = meta.get("size")
+    if size is not None and not _bounded_int(size, 0, 4 * 1024 ** 3):
+        return False
+    name = meta.get("name")
+    if name is not None and (not isinstance(name, str)
+                             or len(name) > 1024):
+        return False
+    mime = meta.get("mime")
+    if mime is not None and (not isinstance(mime, str)
+                             or len(mime) > 128):
+        return False
+    for key in ("pw_salt", "pw_hash"):
+        value = meta.get(key)
+        if value is not None and not (
+                isinstance(value, str)
+                and re.fullmatch(r"[0-9a-fA-F]{1,128}", value)):
+            return False
+    exp = meta.get("exp")
+    if exp is not None and not (
+            _bounded_int(exp, 0, 4102444800)  # ..2100-01-01
+            or (isinstance(exp, float) and 0 <= exp <= 4102444800)):
+        return False
+    return True
+
+def _valid_zip_inner(inner):
+    """Bounds for a signed inner-ZIP payload (see _valid_meta)."""
+    if not _valid_meta(inner):
+        return False
+    entry_name = inner.get("entry_name")
+    if not isinstance(entry_name, str) \
+            or not 1 <= len(entry_name) <= 4096:
+        return False
+    zip_name = inner.get("zip_name")
+    if zip_name is not None and (not isinstance(zip_name, str)
+                                 or len(zip_name) > 1024):
+        return False
+    if inner.get("zip_size") is not None and not _bounded_int(
+            inner.get("zip_size"), 0, 4 * 1024 ** 3):
+        return False
+    return (_bounded_int(inner.get("size"), 0, ZIP_MAX_ENTRY_BYTES)
+            and _bounded_int(inner.get("entry_index"), 0, 99999)
+            and _bounded_int(inner.get("z_off"), 0, 4 * 1024 ** 3)
+            and _bounded_int(inner.get("z_comp"), 0, 4 * 1024 ** 3)
+            and inner.get("z_method") in (0, 8)
+            and _bounded_int(inner.get("z_crc"), 0, 2 ** 32 - 1)
+            and _bounded_int(inner.get("z_flags", 0), 0, 65535))
 
 async def _prefetch_producer(ait, first, length, queue):
     """Pull chunks from Telegram ahead of the socket writer into a
@@ -3757,6 +4475,27 @@ _HTML_CSP = ("default-src 'none'; style-src 'unsafe-inline'; "
              "media-src 'self'; img-src data:; base-uri 'none'; "
              "form-action 'self'")
 
+_SIGNED_ROUTES = frozenset({"d", "s", "w", "p", "z", "zs"})
+_PUBLIC_ROUTES = frozenset({"/", "/health", "/robots.txt",
+                            "/sitemap.xml", "/miniapp"})
+
+def _redacted_path(path):
+    """Route prefix only, for server logs: a signed link's
+    signature+payload (and any query string, which can carry
+    Mini App initData) must never land in host logs, where
+    anyone with log access could replay the link."""
+    if not isinstance(path, str) or not path:
+        return "/<redacted>"
+    clean = path.split("?", 1)[0].split("#", 1)[0]
+    if clean in _PUBLIC_ROUTES:
+        return clean
+    segment = clean.split("/")[1] if clean.startswith("/") else ""
+    if segment in _SIGNED_ROUTES:
+        return f"/{segment}/<redacted>"
+    if re.fullmatch(r"[A-Za-z0-9._-]{1,32}", segment or ""):
+        return f"/{segment}/<redacted>"
+    return "/<redacted>"
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AnonnFileLink"
     sys_version = ""
@@ -3772,6 +4511,8 @@ class Handler(BaseHTTPRequestHandler):
     timeout = HTTP_KEEPALIVE_TIMEOUT if HTTP_KEEPALIVE else 60
 
     def log_message(self, *args):
+        # Stdlib access log stays OFF: its request line carries
+        # the full signed path (signature + payload = the link).
         pass
 
     def setup(self):
@@ -3832,7 +4573,8 @@ class Handler(BaseHTTPRequestHandler):
             self._close_after = True
             self.close_connection = True
         except Exception as e:
-            _log_exc(f"http {method} {getattr(self, 'path', '?')}", e)
+            _log_exc(f"http {method} "
+                     f"{_redacted_path(getattr(self, 'path', ''))}", e)
             _record_failure_safe("http")
             self._close_after = True
             self.close_connection = True
@@ -3893,15 +4635,16 @@ class Handler(BaseHTTPRequestHandler):
                    ctype="text/html; charset=utf-8", extra=None):
         if isinstance(body, str):
             body = body.encode()
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        headers = {"Content-Type": ctype,
+                   "Content-Length": str(len(body)),
+                   "Cache-Control": "no-store",
+                   "Referrer-Policy": "no-referrer",
+                   "X-Content-Type-Options": "nosniff"}
         if ctype.startswith("text/html"):
-            self.send_header("Content-Security-Policy", _HTML_CSP)
-        for key, value in (extra or {}).items():
+            headers["Content-Security-Policy"] = _HTML_CSP
+        headers.update(extra or {})  # caller wins, no duplicates
+        self.send_response(status)
+        for key, value in headers.items():
             self.send_header(key, value)
         self._connection_headers()
         self.end_headers()
@@ -3934,11 +4677,17 @@ class Handler(BaseHTTPRequestHandler):
         if handle_miniapp(self, "POST", parsed):
             return
         parts = parsed.path.split("/")
-        if len(parts) != 4 or parts[1] not in ("d", "s", "w"):
+        if len(parts) != 4 or parts[1] not in ("d", "s", "w",
+                                               "z", "zs"):
             self.send_error(404, "Not found")
             return
         sig, payload = parts[2], urllib.parse.unquote(parts[3])
-        if not _ct_equal(sig, sign(payload)):
+        # Inner-ZIP links are domain-separated ("z:") and carry
+        # the parent's password/expiry; their unlock POST lands
+        # here too, so a protected inner file can be opened.
+        expected = sign("z:" + payload) if parts[1] in ("z", "zs") \
+            else sign(payload)
+        if len(payload) > 16384 or not _ct_equal(sig, expected):
             self.send_error(403, "Bad link signature")
             return
         try:
@@ -3946,20 +4695,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.send_error(404, "Unknown file")
             return
-        if not _valid_meta(meta) or not meta.get("pw_hash"):
+        valid = _valid_zip_inner(meta) if parts[1] in ("z", "zs") \
+            else _valid_meta(meta)
+        if not valid or not meta.get("pw_hash"):
             self.send_error(404, "Unknown file")
             return
         if is_revoked(meta) or is_expired(meta):
             self.send_error(410, "This link is no longer available")
             return
         ip = _client_ip(self)
-        if not _pw_allowed(ip, sig):
-            self._close_after = True  # body unread: no keepalive reuse
-            self._send_html(
-                "Too many password attempts. Try again later.",
-                status=429, ctype="text/plain; charset=utf-8",
-                extra={"Retry-After": str(PW_WINDOW)})
-            return
         try:
             # Clamp both ways: a negative length would make
             # rfile.read(-n) read until EOF (hang + unbounded).
@@ -3972,8 +4716,15 @@ class Handler(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(
             self.rfile.read(length).decode("utf-8", "ignore"))
         password = (form.get("password") or [""])[0]
+        # Atomic check+record: parallel guesses share one cap.
+        if not _pw_reserve_attempt(ip, sig):
+            self._send_html(
+                "Too many password attempts. Try again later.",
+                status=429, ctype="text/plain; charset=utf-8",
+                extra={"Retry-After": str(PW_WINDOW)})
+            return
         if not verify_password(meta, password):
-            _pw_record_failure(ip, sig)
+            # Reservation already recorded this failure.
             self._send_html(password_page(
                 meta.get("name"), "Wrong password, try again."),
                 status=401)
@@ -3999,7 +4750,20 @@ class Handler(BaseHTTPRequestHandler):
         if handle_miniapp(self, "GET", parsed):
             return
         if parsed.path == "/":
-            self._send_html(LANDING)
+            self._send_html(landing_page(), extra={
+                "Cache-Control": "public, max-age=3600"})
+            return
+        if parsed.path == "/robots.txt":
+            self._send_html(robots_txt(),
+                            ctype="text/plain; charset=utf-8",
+                            extra={"Cache-Control":
+                                   "public, max-age=3600"})
+            return
+        if parsed.path == "/sitemap.xml":
+            self._send_html(sitemap_xml(),
+                            ctype="application/xml; charset=utf-8",
+                            extra={"Cache-Control":
+                                   "public, max-age=3600"})
             return
         if parsed.path == "/health":
             # Accurate: Telegram connected AND loop heartbeat fresh
@@ -4015,7 +4779,8 @@ class Handler(BaseHTTPRequestHandler):
         if parts[1:2] == ["p"] and len(parts) in (4, 5):
             # /p/<sig>/<payload>[/playlist.m3u] or ?format=m3u
             sig, payload = parts[2], urllib.parse.unquote(parts[3])
-            if not _ct_equal(sig, sign("p:" + payload)):
+            if len(payload) > 16384 \
+                    or not _ct_equal(sig, sign("p:" + payload)):
                 self.send_error(403, "Bad link signature")
                 return
             try:
@@ -4030,10 +4795,17 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 5 and parts[4] != "playlist.m3u":
                 self.send_error(404, "Not found")
                 return
+            _warmed = 0
             for _item in items:
-                if _playlist_state(_item) == "ok":
-                    schedule_prefetch(_item)
+                if _warmed >= 3:
                     break
+                if _playlist_state(_item) == "ok":
+                    # Warm the first few: players advance through
+                    # the list, and each resolve is single-flight.
+                    if schedule_prefetch(_item):
+                        _warmed += 1
+                    elif meta_cache_get(_item, count=False) is not None:
+                        _warmed += 1
             if want_m3u:
                 self._send_html(
                     playlist_m3u(items),
@@ -4047,7 +4819,8 @@ class Handler(BaseHTTPRequestHandler):
             # /z/<sig>/<payload> inner-ZIP download, /zs/ stream.
             # Signature is domain-separated ("z:") like playlists.
             sig, payload = parts[2], urllib.parse.unquote(parts[3])
-            if not _ct_equal(sig, sign("z:" + payload)):
+            if len(payload) > 16384 \
+                    or not _ct_equal(sig, sign("z:" + payload)):
                 self.send_error(403, "Bad link signature")
                 return
             try:
@@ -4059,16 +4832,22 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_error(404, "Unknown file")
                 return
-            if not _valid_meta({**parent, "size": inner.get("size")}) \
-                    or not all(isinstance(inner.get(k), int)
-                               and inner[k] >= 0
-                               for k in ("size", "z_off", "z_comp",
-                                         "z_method")) \
-                    or not isinstance(inner.get("entry_name"), str):
+            if not _valid_zip_inner(inner) \
+                    or not _valid_meta(parent):
                 self.send_error(404, "Unknown file")
                 return
             if is_revoked(parent):
                 self.send_error(410, "This link was revoked by its owner")
+                return
+            # Parent password/expiry ride in the inner payload
+            # and are enforced exactly like a /d/ link.
+            if is_expired(inner):
+                self.send_error(410, "This link has expired")
+                return
+            if inner.get("pw_hash") \
+                    and not self._pw_cookie_ok(sig, payload):
+                self._send_html(password_page(inner.get("name")),
+                                status=401)
                 return
             rng = self.headers.get("Range", "")
             if not getattr(self, "_head_only", False) and (
@@ -4079,7 +4858,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if len(parts) == 4 and parts[1] in ("d", "s", "w"):
             sig, payload = parts[2], urllib.parse.unquote(parts[3])
-            if not _ct_equal(sig, sign(payload)):
+            if len(payload) > 16384 \
+                    or not _ct_equal(sig, sign(payload)):
                 self.send_error(403, "Bad link signature")
                 return
             try:
@@ -4519,9 +5299,8 @@ def _uptime():
 
 def own_stats(user_id):
     seen, mine = set(), []
-    for e in STORE.get("log", []):
-        if str(e.get("user_id")) != str(user_id) \
-                or e.get("chat_id") is None:
+    for e in _user_log_entries(user_id):
+        if e.get("chat_id") is None:
             continue
         key = file_key(e["chat_id"], e.get("message_id"))
         if key in seen:      # duplicate log entry: count once
@@ -4529,11 +5308,11 @@ def own_stats(user_id):
         seen.add(key)
         mine.append(e)
     downloads = streams = 0
+    counts = STORE.get("counts", {})
     for e in mine:
-        d, s = hit_counts({"chat_id": e["chat_id"],
-                           "message_id": e["message_id"]})
-        downloads += d
-        streams += s
+        c = counts.get(file_key(e["chat_id"], e["message_id"]), {})
+        downloads += c.get("d", 0)
+        streams += c.get("s", 0)
     u = STORE.get("users", {}).get(str(user_id), {})
     return {"links": len(mine), "files": u.get("files", len(mine)),
             "bytes": u.get("bytes", sum(e.get("size") or 0 for e in mine)),
@@ -4556,7 +5335,7 @@ LANG_CODES = frozenset(code for code, _flag, _name in LANGS)
 # to English via tr() until translated.
 STRINGS = {
  "en": {
-  "request_bot": "💡 Didn't find what you want? Request it free",
+  "request_bot": "💡 Request a free bot",
   "request_bot_prompt": "💡 Got a bot idea? Don't be shy — ask! It's free. I'll try to make it in time, but no guarantee of course.\n✍️ Describe your bot idea in one message",
   "request_bot_done": "I'll try to make it in time, but no guarantee — it's free 💡",
   "request_bot_limit": "💡 You already requested a bot today.\n⏳ One request per day — try again tomorrow.",
@@ -4571,6 +5350,8 @@ STRINGS = {
   "help_title": "❓ **Help — what do you want to do?**",
   "pick_task": "👇 Pick a task", "family": "🧭 Anonn family 👇",
   "family_intro": "Every Anonn bot, one tap away 👇", "live": "🟢 live", "soon": "🕐 soon",
+  "family_request": "💡 Didn't find what you want?\n     Request it free below 👇",
+  "password_links": "🔐 Password Links",
   "all_help_topics": "❓ All help topics",
   "open_support": "💬 Open support", "online": "🟢 Online",
   "uptime": "⏱ Uptime: {time}", "no_links": "📭 No links yet",
@@ -4591,14 +5372,17 @@ STRINGS = {
   "ob3": "📦 ZIP preview · 🔗 My Links · 🧭 Anonn family",
   "sendfile_body": "👇 Send or forward any file (≤2 GB)\n⬇️ I'll reply with a download +\n     stream link instantly ⚡\n📦 ZIP? Then tap **Preview inside ZIP**",
   "topic_getlink": "📤 Get a link", "topic_batch": "📦 Batch many files",
-  "topic_zip": "📦 ZIP preview", "topic_password": "🔐 Password link",
+  "topic_password": "🔐 Password link",
   "topic_expiry": "⏳ Expiring link",
   "topic_mylinks": "🔗 My links & revoke",
   "topic_groups": "👥 Groups & channels",
   "topic_ai": "🤖 AI summarize & ask", "topic_support": "💬 Support",
-  "topic_terms": "📜 Terms"},
+  "topic_terms": "📜 Terms",
+  "password_links_body": "🔑 Protect a link with a password\n1️⃣ Pick one of your files below\n     — or send a new file first\n2️⃣ Send the password\n🔐 Opening that link asks for it first",
+  "password_links_pick": "👇 Tap a file to protect it",
+  "password_links_empty": "📭 No files yet — send one first,\n     then come back here"},
  "es": {
-  "request_bot": "💡 ¿No encontraste lo que buscas? Pídelo gratis",
+  "request_bot": "💡 Pide un bot gratis",
   "request_bot_prompt": "💡 ¿Tienes una idea de bot? ¡No seas tímido, pide! Es gratis. Intentaré hacerlo a tiempo, pero sin garantía, por supuesto.\n✍️ Describe tu idea de bot en un mensaje",
   "request_bot_done": "Intentaré hacerlo a tiempo, pero sin garantía — es gratis 💡",
   "request_bot_limit": "💡 Ya pediste un bot hoy.\n⏳ Un pedido por día — inténtalo mañana.",
@@ -4614,6 +5398,11 @@ STRINGS = {
   "help_title": "❓ **Ayuda — ¿qué quieres hacer?**",
   "pick_task": "👇 Elige una tarea", "family": "🧭 Familia Anonn 👇",
   "family_intro": "Todos los bots Anonn, a un toque 👇", "live": "🟢 activo", "soon": "🕐 pronto",
+  "family_request": "💡 ¿No encontraste lo que buscas?\n     Pídelo gratis abajo 👇",
+  "password_links": "🔐 Con contraseña",
+  "password_links_body": "🔑 Protege un enlace con contraseña\n1️⃣ Elige uno de tus archivos abajo\n     — o envía primero un archivo nuevo\n2️⃣ Envía la contraseña\n🔐 Al abrir ese enlace la pedirá primero",
+  "password_links_pick": "👇 Toca un archivo para protegerlo",
+  "password_links_empty": "📭 Aún no hay archivos — envía uno primero,\n     luego vuelve aquí",
   "all_help_topics": "❓ Todos los temas de ayuda",
   "open_support": "💬 Abrir soporte", "online": "🟢 En línea",
   "uptime": "⏱ Tiempo activo: {time}",
@@ -4637,7 +5426,6 @@ STRINGS = {
   "sendfile_body": "👇 Envía o reenvía cualquier archivo (≤2 GB)\n⬇️ Responderé con un enlace de\n     descarga + streaming al instante ⚡\n📦 ¿ZIP? Toca **Vista previa del ZIP**",
   "topic_getlink": "📤 Obtener un enlace",
   "topic_batch": "📦 Muchos archivos a la vez",
-  "topic_zip": "📦 Vista previa ZIP",
   "topic_password": "🔐 Enlace con contraseña",
   "topic_expiry": "⏳ Enlace que caduca",
   "topic_mylinks": "🔗 Mis enlaces y revocar",
@@ -4645,7 +5433,7 @@ STRINGS = {
   "topic_ai": "🤖 IA: resumir y preguntar",
   "topic_support": "💬 Soporte", "topic_terms": "📜 Términos"},
  "hi": {
-  "request_bot": "💡 जो चाहिए था नहीं मिला? मुफ़्त में माँगें",
+  "request_bot": "💡 मुफ़्त बॉट माँगें",
   "request_bot_prompt": "💡 बॉट का कोई आइडिया है? शर्माएँ नहीं — माँगें! यह मुफ़्त है। मैं समय पर बनाने की कोशिश करूँगा, लेकिन ज़ाहिर है कोई गारंटी नहीं।\n✍️ अपने बॉट का आइडिया एक संदेश में बताएँ",
   "request_bot_done": "मैं समय पर बनाने की कोशिश करूँगा, लेकिन कोई गारंटी नहीं — यह मुफ़्त है 💡",
   "request_bot_limit": "💡 आप आज पहले ही एक बॉट माँग चुके हैं।\n⏳ दिन में एक अनुरोध — कल फिर कोशिश करें।",
@@ -4661,6 +5449,11 @@ STRINGS = {
   "help_title": "❓ **मदद — आप क्या करना चाहते हैं?**",
   "pick_task": "👇 एक काम चुनें", "family": "🧭 Anonn परिवार 👇",
   "family_intro": "सभी Anonn बॉट, एक टैप दूर 👇", "live": "🟢 लाइव", "soon": "🕐 जल्द",
+  "family_request": "💡 जो चाहिए था नहीं मिला?\n     नीचे मुफ़्त में माँगें 👇",
+  "password_links": "🔐 पासवर्ड लिंक",
+  "password_links_body": "🔑 पासवर्ड से लिंक सुरक्षित करें\n1️⃣ नीचे अपनी कोई फ़ाइल चुनें\n     — या पहले नई फ़ाइल भेजें\n2️⃣ पासवर्ड भेजें\n🔐 वह लिंक खोलने पर पहले पासवर्ड माँगेगा",
+  "password_links_pick": "👇 सुरक्षित करने के लिए फ़ाइल दबाएँ",
+  "password_links_empty": "📭 अभी कोई फ़ाइल नहीं — पहले एक भेजें,\n     फिर यहाँ वापस आएँ",
   "all_help_topics": "❓ मदद के सभी विषय",
   "open_support": "💬 सहायता खोलें", "online": "🟢 ऑनलाइन",
   "uptime": "⏱ अपटाइम: {time}", "no_links": "📭 अभी कोई लिंक नहीं",
@@ -4681,14 +5474,14 @@ STRINGS = {
   "ob3": "📦 ZIP झलक · 🔗 मेरे लिंक · 🧭 Anonn परिवार",
   "sendfile_body": "👇 कोई फ़ाइल भेजें या फ़ॉरवर्ड करें (≤2 GB)\n⬇️ मैं तुरंत डाउनलोड +\n     स्ट्रीम लिंक भेजूँगा ⚡\n📦 ZIP? फिर **ZIP के अंदर देखें** दबाएँ",
   "topic_getlink": "📤 लिंक पाएँ", "topic_batch": "📦 कई फ़ाइलें एक साथ",
-  "topic_zip": "📦 ZIP झलक", "topic_password": "🔐 पासवर्ड लिंक",
+  "topic_password": "🔐 पासवर्ड लिंक",
   "topic_expiry": "⏳ समाप्त होने वाला लिंक",
   "topic_mylinks": "🔗 मेरे लिंक और रद्द करना",
   "topic_groups": "👥 समूह और चैनल",
   "topic_ai": "🤖 AI सारांश और सवाल", "topic_support": "💬 सहायता",
   "topic_terms": "📜 शर्तें"},
  "ar": {
-  "request_bot": "💡 لم تجد ما تريده؟ اطلبه مجانًا",
+  "request_bot": "💡 اطلب بوتًا مجانًا",
   "request_bot_prompt": "💡 لديك فكرة بوت؟ لا تخجل — اطلب! إنه مجاني. سأحاول صنعه في الوقت، لكن بلا ضمان بالطبع.\n✍️ صِف فكرة البوت في رسالة واحدة",
   "request_bot_done": "سأحاول صنعه في الوقت، لكن بلا ضمان — إنه مجاني 💡",
   "request_bot_limit": "💡 لقد طلبت بوتًا اليوم بالفعل.\n⏳ طلب واحد في اليوم — حاول غدًا.",
@@ -4704,6 +5497,11 @@ STRINGS = {
   "help_title": "❓ **مساعدة — ماذا تريد أن تفعل؟**",
   "pick_task": "👇 اختر مهمة", "family": "🧭 عائلة Anonn 👇",
   "family_intro": "كل بوتات Anonn على بُعد نقرة 👇", "live": "🟢 متاح", "soon": "🕐 قريبًا",
+  "family_request": "💡 لم تجد ما تريده؟\n     اطلبه مجانًا بالأسفل 👇",
+  "password_links": "🔐 روابط بكلمة مرور",
+  "password_links_body": "🔑 احمِ رابطًا بكلمة مرور\n1️⃣ اختر أحد ملفاتك بالأسفل\n     — أو أرسل ملفًا جديدًا أولًا\n2️⃣ أرسل كلمة المرور\n🔐 فتح ذلك الرابط سيطلبها أولًا",
+  "password_links_pick": "👇 اضغط ملفًا لحمايته",
+  "password_links_empty": "📭 لا ملفات بعد — أرسل واحدًا أولًا،\n     ثم عد إلى هنا",
   "all_help_topics": "❓ كل مواضيع المساعدة",
   "open_support": "💬 فتح الدعم", "online": "🟢 متصل",
   "uptime": "⏱ مدة التشغيل: {time}", "no_links": "📭 لا روابط بعد",
@@ -4725,14 +5523,14 @@ STRINGS = {
   "sendfile_body": "👇 أرسل أو حوّل أي ملف (≤2 GB)\n⬇️ سأرد برابط تحميل +\n     بث فورًا ⚡\n📦 ZIP؟ اضغط **معاينة داخل ZIP**",
   "topic_getlink": "📤 الحصول على رابط",
   "topic_batch": "📦 ملفات كثيرة دفعة واحدة",
-  "topic_zip": "📦 معاينة ZIP", "topic_password": "🔐 رابط بكلمة مرور",
+  "topic_password": "🔐 رابط بكلمة مرور",
   "topic_expiry": "⏳ رابط منتهي الصلاحية",
   "topic_mylinks": "🔗 روابطي والإلغاء",
   "topic_groups": "👥 المجموعات والقنوات",
   "topic_ai": "🤖 الذكاء الاصطناعي: تلخيص وسؤال",
   "topic_support": "💬 الدعم", "topic_terms": "📜 الشروط"},
  "ru": {
-  "request_bot": "💡 Не нашли нужное? Запросите бесплатно",
+  "request_bot": "💡 Запросить бота бесплатно",
   "request_bot_prompt": "💡 Есть идея бота? Не стесняйтесь — просите! Это бесплатно. Постараюсь сделать вовремя, но, конечно, без гарантии.\n✍️ Опишите идею бота одним сообщением",
   "request_bot_done": "Постараюсь сделать вовремя, но без гарантии — это бесплатно 💡",
   "request_bot_limit": "💡 Вы уже запрашивали бота сегодня.\n⏳ Один запрос в день — попробуйте завтра.",
@@ -4748,6 +5546,11 @@ STRINGS = {
   "help_title": "❓ **Помощь — что вы хотите сделать?**",
   "pick_task": "👇 Выберите задачу", "family": "🧭 Семья Anonn 👇",
   "family_intro": "Все боты Anonn — в одно касание 👇", "live": "🟢 работает", "soon": "🕐 скоро",
+  "family_request": "💡 Не нашли нужное?\n     Запросите бесплатно ниже 👇",
+  "password_links": "🔐 Ссылки с паролем",
+  "password_links_body": "🔑 Защитите ссылку паролем\n1️⃣ Выберите файл ниже\n     — или сначала отправьте новый\n2️⃣ Отправьте пароль\n🔐 При открытии ссылка сначала спросит его",
+  "password_links_pick": "👇 Нажмите файл, чтобы защитить его",
+  "password_links_empty": "📭 Файлов пока нет — сначала отправьте один,\n     затем вернитесь сюда",
   "all_help_topics": "❓ Все темы помощи",
   "open_support": "💬 Открыть поддержку", "online": "🟢 Онлайн",
   "uptime": "⏱ Время работы: {time}", "no_links": "📭 Ссылок пока нет",
@@ -4771,14 +5574,14 @@ STRINGS = {
   "sendfile_body": "👇 Отправьте или перешлите любой файл (≤2 ГБ)\n⬇️ Я сразу отвечу ссылкой для\n     скачивания + стрима ⚡\n📦 ZIP? Нажмите **Просмотр внутри ZIP**",
   "topic_getlink": "📤 Получить ссылку",
   "topic_batch": "📦 Много файлов сразу",
-  "topic_zip": "📦 Просмотр ZIP", "topic_password": "🔐 Ссылка с паролем",
+  "topic_password": "🔐 Ссылка с паролем",
   "topic_expiry": "⏳ Истекающая ссылка",
   "topic_mylinks": "🔗 Мои ссылки и отзыв",
   "topic_groups": "👥 Группы и каналы",
   "topic_ai": "🤖 ИИ: кратко и спросить",
   "topic_support": "💬 Поддержка", "topic_terms": "📜 Условия"},
  "pt": {
-  "request_bot": "💡 Não achou o que queria? Peça grátis",
+  "request_bot": "💡 Peça um bot grátis",
   "request_bot_prompt": "💡 Tem uma ideia de bot? Não seja tímido — peça! É grátis. Vou tentar fazer a tempo, mas sem garantia, claro.\n✍️ Descreva sua ideia de bot em uma mensagem",
   "request_bot_done": "Vou tentar fazer a tempo, mas sem garantia — é grátis 💡",
   "request_bot_limit": "💡 Você já pediu um bot hoje.\n⏳ Um pedido por dia — tente amanhã.",
@@ -4794,6 +5597,11 @@ STRINGS = {
   "help_title": "❓ **Ajuda — o que você quer fazer?**",
   "pick_task": "👇 Escolha uma tarefa", "family": "🧭 Família Anonn 👇",
   "family_intro": "Todos os bots Anonn, a um toque 👇", "live": "🟢 ativo", "soon": "🕐 em breve",
+  "family_request": "💡 Não achou o que queria?\n     Peça grátis abaixo 👇",
+  "password_links": "🔐 Links com senha",
+  "password_links_body": "🔑 Proteja um link com senha\n1️⃣ Escolha um dos seus arquivos abaixo\n     — ou envie um novo primeiro\n2️⃣ Envie a senha\n🔐 Abrir esse link pede a senha primeiro",
+  "password_links_pick": "👇 Toque em um arquivo para protegê-lo",
+  "password_links_empty": "📭 Nenhum arquivo ainda — envie um primeiro,\n     depois volte aqui",
   "all_help_topics": "❓ Todos os tópicos de ajuda",
   "open_support": "💬 Abrir suporte", "online": "🟢 Online",
   "uptime": "⏱ Tempo ativo: {time}", "no_links": "📭 Nenhum link ainda",
@@ -4816,14 +5624,14 @@ STRINGS = {
   "sendfile_body": "👇 Envie ou encaminhe qualquer arquivo (≤2 GB)\n⬇️ Respondo com link de download +\n     streaming na hora ⚡\n📦 ZIP? Toque em **Prévia dentro do ZIP**",
   "topic_getlink": "📤 Pegar um link",
   "topic_batch": "📦 Muitos arquivos de uma vez",
-  "topic_zip": "📦 Prévia ZIP", "topic_password": "🔐 Link com senha",
+  "topic_password": "🔐 Link com senha",
   "topic_expiry": "⏳ Link que expira",
   "topic_mylinks": "🔗 Meus links e revogar",
   "topic_groups": "👥 Grupos e canais",
   "topic_ai": "🤖 IA: resumir e perguntar",
   "topic_support": "💬 Suporte", "topic_terms": "📜 Termos"},
  "fr": {
-  "request_bot": "💡 Introuvable ? Demandez-le gratuitement",
+  "request_bot": "💡 Demander un bot gratuit",
   "request_bot_prompt": "💡 Une idée de bot ? Ne soyez pas timide — demandez ! C'est gratuit. J'essaierai de le faire à temps, mais sans garantie, bien sûr.\n✍️ Décrivez votre idée de bot en un message",
   "request_bot_done": "J'essaierai de le faire à temps, mais sans garantie — c'est gratuit 💡",
   "request_bot_limit": "💡 Vous avez déjà demandé un bot aujourd'hui.\n⏳ Une demande par jour — réessayez demain.",
@@ -4840,6 +5648,11 @@ STRINGS = {
   "pick_task": "👇 Choisissez une tâche",
   "family": "🧭 Famille Anonn 👇",
   "family_intro": "Tous les bots Anonn, à un toucher 👇", "live": "🟢 en ligne", "soon": "🕐 bientôt",
+  "family_request": "💡 Introuvable ?\n     Demandez-le gratuitement ci-dessous 👇",
+  "password_links": "🔐 Liens protégés",
+  "password_links_body": "🔑 Protégez un lien avec un mot de passe\n1️⃣ Choisissez un de vos fichiers ci-dessous\n     — ou envoyez-en d'abord un nouveau\n2️⃣ Envoyez le mot de passe\n🔐 L'ouverture du lien le demandera d'abord",
+  "password_links_pick": "👇 Touchez un fichier pour le protéger",
+  "password_links_empty": "📭 Aucun fichier — envoyez-en un d'abord,\n     puis revenez ici",
   "all_help_topics": "❓ Tous les sujets d'aide",
   "open_support": "💬 Ouvrir le support", "online": "🟢 En ligne",
   "uptime": "⏱ Temps de fonctionnement : {time}",
@@ -4863,14 +5676,14 @@ STRINGS = {
   "sendfile_body": "👇 Envoyez ou transférez un fichier (≤2 Go)\n⬇️ Je réponds avec un lien de\n     téléchargement + streaming ⚡\n📦 ZIP ? Touchez **Aperçu dans le ZIP**",
   "topic_getlink": "📤 Obtenir un lien",
   "topic_batch": "📦 Plusieurs fichiers à la fois",
-  "topic_zip": "📦 Aperçu ZIP", "topic_password": "🔐 Lien avec mot de passe",
+  "topic_password": "🔐 Lien avec mot de passe",
   "topic_expiry": "⏳ Lien qui expire",
   "topic_mylinks": "🔗 Mes liens et révoquer",
   "topic_groups": "👥 Groupes et canaux",
   "topic_ai": "🤖 IA : résumer et demander",
   "topic_support": "💬 Support", "topic_terms": "📜 Conditions"},
  "de": {
-  "request_bot": "💡 Nicht gefunden? Kostenlos anfragen",
+  "request_bot": "💡 Kostenlosen Bot anfragen",
   "request_bot_prompt": "💡 Hast du eine Bot-Idee? Sei nicht schüchtern — frag einfach! Es ist kostenlos. Ich versuche, ihn rechtzeitig zu machen, aber natürlich ohne Garantie.\n✍️ Beschreibe deine Bot-Idee in einer Nachricht",
   "request_bot_done": "Ich versuche, ihn rechtzeitig zu machen, aber ohne Garantie — er ist kostenlos 💡",
   "request_bot_limit": "💡 Du hast heute schon einen Bot angefragt.\n⏳ Eine Anfrage pro Tag — versuch es morgen wieder.",
@@ -4886,6 +5699,11 @@ STRINGS = {
   "help_title": "❓ **Hilfe — was möchtest du tun?**",
   "pick_task": "👇 Wähle eine Aufgabe", "family": "🧭 Anonn-Familie 👇",
   "family_intro": "Alle Anonn-Bots, einen Tipp entfernt 👇", "live": "🟢 aktiv", "soon": "🕐 bald",
+  "family_request": "💡 Nicht gefunden?\n     Kostenlos unten anfragen 👇",
+  "password_links": "🔐 Passwort-Links",
+  "password_links_body": "🔑 Link mit Passwort schützen\n1️⃣ Wähle unten eine deiner Dateien\n     — oder sende zuerst eine neue\n2️⃣ Sende das Passwort\n🔐 Beim Öffnen wird es zuerst abgefragt",
+  "password_links_pick": "👇 Tippe auf eine Datei, um sie zu schützen",
+  "password_links_empty": "📭 Noch keine Dateien — sende zuerst eine,\n     dann komm hierher zurück",
   "all_help_topics": "❓ Alle Hilfethemen",
   "open_support": "💬 Support öffnen", "online": "🟢 Online",
   "uptime": "⏱ Laufzeit: {time}", "no_links": "📭 Noch keine Links",
@@ -4907,14 +5725,14 @@ STRINGS = {
   "sendfile_body": "👇 Sende oder leite eine Datei weiter (≤2 GB)\n⬇️ Ich antworte sofort mit Download- +\n     Stream-Link ⚡\n📦 ZIP? Tippe auf **In ZIP hineinschauen**",
   "topic_getlink": "📤 Link erhalten",
   "topic_batch": "📦 Viele Dateien auf einmal",
-  "topic_zip": "📦 ZIP-Vorschau", "topic_password": "🔐 Passwort-Link",
+  "topic_password": "🔐 Passwort-Link",
   "topic_expiry": "⏳ Ablaufender Link",
   "topic_mylinks": "🔗 Meine Links & widerrufen",
   "topic_groups": "👥 Gruppen & Kanäle",
   "topic_ai": "🤖 KI: zusammenfassen & fragen",
   "topic_support": "💬 Support", "topic_terms": "📜 Bedingungen"},
  "tr": {
-  "request_bot": "💡 Aradığını bulamadın mı? Ücretsiz iste",
+  "request_bot": "💡 Ücretsiz bot iste",
   "request_bot_prompt": "💡 Bir bot fikrin mi var? Çekinme — iste! Ücretsiz. Zamanında yapmaya çalışacağım, ama elbette garanti yok.\n✍️ Bot fikrini tek mesajda anlat",
   "request_bot_done": "Zamanında yapmaya çalışacağım, ama garanti yok — ücretsiz 💡",
   "request_bot_limit": "💡 Bugün zaten bir bot istedin.\n⏳ Günde bir istek — yarın tekrar dene.",
@@ -4930,6 +5748,11 @@ STRINGS = {
   "help_title": "❓ **Yardım — ne yapmak istersin?**",
   "pick_task": "👇 Bir görev seç", "family": "🧭 Anonn ailesi 👇",
   "family_intro": "Tüm Anonn botları tek dokunuşla 👇", "live": "🟢 aktif", "soon": "🕐 yakında",
+  "family_request": "💡 Aradığını bulamadın mı?\n     Aşağıdan ücretsiz iste 👇",
+  "password_links": "🔐 Parolalı Bağlantılar",
+  "password_links_body": "🔑 Bağlantıyı parolayla koru\n1️⃣ Aşağıdan bir dosyanı seç\n     — ya da önce yeni dosya gönder\n2️⃣ Parolayı gönder\n🔐 Bağlantı açılınca önce parola sorar",
+  "password_links_pick": "👇 Korumak için bir dosyaya dokun",
+  "password_links_empty": "📭 Henüz dosya yok — önce bir tane gönder,\n     sonra buraya dön",
   "all_help_topics": "❓ Tüm yardım konuları",
   "open_support": "💬 Desteği aç", "online": "🟢 Çevrimiçi",
   "uptime": "⏱ Çalışma süresi: {time}",
@@ -4953,14 +5776,14 @@ STRINGS = {
   "sendfile_body": "👇 Bir dosya gönder veya ilet (≤2 GB)\n⬇️ Anında indirme +\n     yayın bağlantısıyla cevap vereceğim ⚡\n📦 ZIP? **ZIP içine bak**'a dokun",
   "topic_getlink": "📤 Bağlantı al",
   "topic_batch": "📦 Birçok dosya birden",
-  "topic_zip": "📦 ZIP önizleme", "topic_password": "🔐 Parolalı bağlantı",
+  "topic_password": "🔐 Parolalı bağlantı",
   "topic_expiry": "⏳ Süresi dolan bağlantı",
   "topic_mylinks": "🔗 Bağlantılarım ve iptal",
   "topic_groups": "👥 Gruplar ve kanallar",
   "topic_ai": "🤖 Yapay zekâ: özetle ve sor",
   "topic_support": "💬 Destek", "topic_terms": "📜 Şartlar"},
  "id": {
-  "request_bot": "💡 Tidak menemukan yang dicari? Minta gratis",
+  "request_bot": "💡 Minta bot gratis",
   "request_bot_prompt": "💡 Punya ide bot? Jangan malu — minta saja! Gratis. Saya akan coba membuatnya tepat waktu, tapi tentu tanpa jaminan.\n✍️ Jelaskan ide botmu dalam satu pesan",
   "request_bot_done": "Saya akan coba membuatnya tepat waktu, tapi tanpa jaminan — ini gratis 💡",
   "request_bot_limit": "💡 Kamu sudah meminta bot hari ini.\n⏳ Satu permintaan per hari — coba lagi besok.",
@@ -4976,6 +5799,11 @@ STRINGS = {
   "help_title": "❓ **Bantuan — mau melakukan apa?**",
   "pick_task": "👇 Pilih tugas", "family": "🧭 Keluarga Anonn 👇",
   "family_intro": "Semua bot Anonn, sekali ketuk 👇", "live": "🟢 aktif", "soon": "🕐 segera",
+  "family_request": "💡 Tidak menemukan yang dicari?\n     Minta gratis di bawah 👇",
+  "password_links": "🔐 Link Kata Sandi",
+  "password_links_body": "🔑 Lindungi link dengan kata sandi\n1️⃣ Pilih salah satu filemu di bawah\n     — atau kirim file baru dulu\n2️⃣ Kirim kata sandinya\n🔐 Membuka link itu akan memintanya dulu",
+  "password_links_pick": "👇 Ketuk file untuk melindunginya",
+  "password_links_empty": "📭 Belum ada file — kirim satu dulu,\n     lalu kembali ke sini",
   "all_help_topics": "❓ Semua topik bantuan",
   "open_support": "💬 Buka dukungan", "online": "🟢 Online",
   "uptime": "⏱ Waktu aktif: {time}", "no_links": "📭 Belum ada link",
@@ -4998,14 +5826,14 @@ STRINGS = {
   "sendfile_body": "👇 Kirim atau teruskan file apa saja (≤2 GB)\n⬇️ Saya balas dengan link unduh +\n     streaming seketika ⚡\n📦 ZIP? Ketuk **Lihat isi ZIP**",
   "topic_getlink": "📤 Dapatkan link",
   "topic_batch": "📦 Banyak file sekaligus",
-  "topic_zip": "📦 Pratinjau ZIP", "topic_password": "🔐 Link kata sandi",
+  "topic_password": "🔐 Link kata sandi",
   "topic_expiry": "⏳ Link kedaluwarsa",
   "topic_mylinks": "🔗 Link saya & cabut",
   "topic_groups": "👥 Grup & saluran",
   "topic_ai": "🤖 AI: ringkas & tanya",
   "topic_support": "💬 Dukungan", "topic_terms": "📜 Ketentuan"},
  "ur": {
-  "request_bot": "💡 جو چاہیے تھا نہیں ملا؟ مفت میں مانگیں",
+  "request_bot": "💡 مفت بوٹ مانگیں",
   "request_bot_prompt": "💡 بوٹ کا کوئی آئیڈیا ہے؟ شرمائیں نہیں — مانگیں! یہ مفت ہے۔ میں وقت پر بنانے کی کوشش کروں گا، لیکن ظاہر ہے کوئی ضمانت نہیں۔\n✍️ اپنے بوٹ کا آئیڈیا ایک پیغام میں بتائیں",
   "request_bot_done": "میں وقت پر بنانے کی کوشش کروں گا، لیکن کوئی ضمانت نہیں — یہ مفت ہے 💡",
   "request_bot_limit": "💡 آپ آج پہلے ہی ایک بوٹ کی درخواست کر چکے ہیں۔\n⏳ دن میں ایک درخواست — کل دوبارہ کوشش کریں۔",
@@ -5021,6 +5849,11 @@ STRINGS = {
   "help_title": "❓ **مدد — آپ کیا کرنا چاہتے ہیں؟**",
   "pick_task": "👇 کوئی کام چنیں", "family": "🧭 Anonn خاندان 👇",
   "family_intro": "تمام Anonn بوٹس، ایک ٹیپ کی دوری پر 👇", "live": "🟢 لائیو", "soon": "🕐 جلد",
+  "family_request": "💡 جو چاہیے تھا نہیں ملا؟\n     نیچے مفت میں مانگیں 👇",
+  "password_links": "🔐 پاس ورڈ لنکس",
+  "password_links_body": "🔑 پاس ورڈ سے لنک محفوظ کریں\n1️⃣ نیچے اپنی کوئی فائل چنیں\n     — یا پہلے نئی فائل بھیجیں\n2️⃣ پاس ورڈ بھیجیں\n🔐 وہ لنک کھولنے پر پہلے پاس ورڈ مانگے گا",
+  "password_links_pick": "👇 محفوظ کرنے کے لیے فائل دبائیں",
+  "password_links_empty": "📭 ابھی کوئی فائل نہیں — پہلے ایک بھیجیں،\n     پھر یہاں واپس آئیں",
   "all_help_topics": "❓ مدد کے تمام موضوعات",
   "open_support": "💬 سپورٹ کھولیں", "online": "🟢 آن لائن",
   "uptime": "⏱ اپ ٹائم: {time}", "no_links": "📭 ابھی کوئی لنک نہیں",
@@ -5041,7 +5874,7 @@ STRINGS = {
   "ob3": "📦 ZIP پیش نظارہ · 🔗 میرے لنکس",
   "sendfile_body": "👇 کوئی فائل بھیجیں یا فارورڈ کریں (≤2 GB)\n⬇️ میں فوراً ڈاؤن لوڈ +\n     اسٹریم لنک بھیجوں گا ⚡\n📦 ZIP؟ پھر **ZIP کے اندر دیکھیں** دبائیں",
   "topic_getlink": "📤 لنک لیں", "topic_batch": "📦 کئی فائلیں ایک ساتھ",
-  "topic_zip": "📦 ZIP پیش نظارہ", "topic_password": "🔐 پاس ورڈ لنک",
+  "topic_password": "🔐 پاس ورڈ لنک",
   "topic_expiry": "⏳ ختم ہونے والا لنک",
   "topic_mylinks": "🔗 میرے لنکس اور منسوخی",
   "topic_groups": "👥 گروپس اور چینلز",
@@ -5158,7 +5991,8 @@ async def ensure_default_lang(event):
             return None
     if code is None:
         if len(_lang_seed_attempted) > 10000:
-            _lang_seed_attempted.clear()
+            for _old in list(_lang_seed_attempted)[:5000]:
+                _lang_seed_attempted.pop(_old, None)
         _lang_seed_attempted[uid] = now
         return None
     _lang_seed_attempted.pop(uid, None)
@@ -5206,11 +6040,7 @@ def lang_picker_view(uid):
             f"👇 {tu(uid, 'choose_language')}")
     return text, with_back(buttons, uid)
 def top_view(uid):
-    from collections import Counter
-    c=Counter()
-    for e in STORE.get("log",[]):
-        ext=(e.get("file") or "").rsplit(".",1)[-1].lower()[:8] if "." in (e.get("file") or "") else "file"
-        c[ext]+=1
+    c = _log_index()["ext"]  # maintained incrementally, no scan
     lines=["🏆 **Top file types**",SEP]
     if not c: lines.append("No links yet — be first! 📤")
     for i,(k,v) in enumerate(c.most_common(10),1):
@@ -5234,12 +6064,13 @@ def start_view(user_id):
     # primary action and the family catalog. Help (ui:help) and
     # All Anonn Bots (ui:family) are distinct screens. The free-bot
     # request tile lives ONLY on the family screen, not here.
+    # Support lives inside Help (topic + open-support), not here.
     buttons = [
         [Button.inline(tu(user_id, "send_file_link"), b"ui:sendfile")],
-        [Button.inline(tu(user_id, "my_links"), b"ui:mylinks"),
-         Button.inline(tu(user_id, "help"), b"ui:help")],
-        [Button.inline(tu(user_id, "status"), b"ui:status"),
-         Button.inline(tu(user_id, "support"), b"ui:support")],
+        [Button.inline(tu(user_id, "password_links"), b"ui:password"),
+         Button.inline(tu(user_id, "my_links"), b"ui:mylinks")],
+        [Button.inline(tu(user_id, "help"), b"ui:help"),
+         Button.inline(tu(user_id, "status"), b"ui:status")],
         # No 🏆 Top on start/home — /top stays a hidden command
         # (handler + ui:top callback unchanged). Balanced pairs;
         # full-width rows are the primary action + catalog only.
@@ -5286,7 +6117,7 @@ def start_view(user_id):
                 f"{SEP}\n"
                 "🚫 No force-subscribe · no expiry\n"
                 "📦 ZIP? Preview inside, link single files")
-    return text, buttons
+    return text, strip_back(buttons)  # root: never a Back
 
 HELP_TOPICS = {
     "getlink": ("📤 Get a link",
@@ -5300,16 +6131,6 @@ HELP_TOPICS = {
               "   — or /batch, then tap Finish ✅\n"
               "🔗 One message with all links\n"
               "🎬 Playlist page + 🎵 .m3u for VLC/MX"),
-    "zip": ("📦 ZIP preview",
-            "1️⃣ Send a .zip file\n"
-            "2️⃣ Tap 📦 **Preview inside ZIP**\n"
-            "3️⃣ Tap any file inside 👇\n"
-            "⬇️ Get its own download / stream link\n"
-            "⚡ Streams straight out of the ZIP —\n"
-            "     no downloading or extracting first\n"
-            "🔍 Search inside works too\n"
-            f"🔐 Password / other formats (rar, 7z…):\n"
-            f"     extract with @{UNZIP_BOT_USERNAME} 👇"),
     "password": ("🔐 Password link",
                  "1️⃣ On a link message: ➕ More options\n"
                  "2️⃣ Tap 🔐 Password Link\n"
@@ -5398,6 +6219,7 @@ def family_view(uid=None):
             row = []
     if row:
         buttons.append(row)
+    lines += [SEP, tu(uid, "family_request")]
     buttons.append(request_bot_button(uid))
     return "\n".join(lines), with_back(buttons, uid)
 
@@ -5410,11 +6232,6 @@ def help_topic_view(topic, uid=None):
     else:
         text = f"❓ **{title}**\n{SEP}\n{body}"
     buttons = []
-    if topic == "zip":
-        # Contextual cross-promo: extract-everything lives in Unzip.
-        buttons.append([cross_promo_button(
-            "unzip", "src_filelink_help_zip",
-            label="Extract with Unzip")])
     buttons.append([Button.inline(tu(uid, "all_help_topics"), b"ui:help"),
                     Button.inline(tu(uid, "send_file"), b"ui:sendfile")])
     if topic == "support":
@@ -5441,7 +6258,8 @@ def status_text(user_id=None):
                   f"▶️ {st['streams']} streams"]
         if not is_admin(user_id):
             used = len(rate_hits(user_id))
-            lines.append(f"⏳ Rate: {used}/{RATE_LIMIT} files this hour")
+            lines.append(f"⏳ Rate: {used}/{RATE_LIMIT} files per "
+                         f"{human_duration(RATE_WINDOW)}")
             if ai_enabled():
                 lines.append(f"🤖 AI today: {ai_usage_today(user_id)}/"
                              f"{ai_daily_cap(user_id)}")
@@ -5484,9 +6302,7 @@ def status_view(user_id):
     return status_text(user_id), with_back(buttons, user_id)
 
 def mylinks_view(user_id):
-    mine = [e for e in STORE.get("log", [])
-            if str(e.get("user_id")) == str(user_id)
-            and e.get("chat_id") is not None][-10:][::-1]
+    mine = _latest_user_entries(user_id, 10, need_chat=True)
     if not mine:
         return (f"**{tu(user_id, 'my_links')}**\n"
                 f"{SEP}\n"
@@ -5526,48 +6342,200 @@ def mylinks_view(user_id):
                                   b"ui:sendfile")])
     return "\n".join(lines), with_back(buttons, user_id)
 
+
+def password_links_view(uid=None):
+    """🔐 Password Links (from the start panel): explains the
+    feature and wires straight into it — tap a recent file to
+    set its password via the existing opt:pw flow (ownership is
+    re-checked in the callback). One Back, last row."""
+    mine = _latest_user_entries(uid, 5, need_chat=True) \
+        if uid is not None else []
+    lines = [f"**{tu(uid, 'password_links')}**", SEP,
+             tu(uid, "password_links_body")]
+    buttons = []
+    if mine:
+        lines += [SEP, tu(uid, "password_links_pick")]
+        for e in mine:
+            buttons.append([Button.inline(
+                _short(f"🔐 {e['file']}", 40),
+                f"opt:pw:{e['chat_id']}:{e['message_id']}".encode())])
+    else:
+        lines += [SEP, tu(uid, "password_links_empty")]
+    buttons.append([Button.inline(tu(uid, "send_file"),
+                                  b"ui:sendfile"),
+                    Button.inline(tu(uid, "my_links"),
+                                  b"ui:mylinks")])
+    return "\n".join(lines), with_back(buttons, uid)
+
 def _entry_day(e):
     return pkt_day(e.get("ts") or e.get("time"))
 
+def _sparkline(values):
+    """Unicode block sparkline; flat/empty series stay readable."""
+    vals = [max(0, v or 0) for v in values]
+    if not vals or max(vals) == 0:
+        return "▁" * len(vals)
+    blocks = "▁▂▃▄▅▆▇█"
+    top = max(vals)
+    return "".join(blocks[min(7, int(v / top * 7.999))] for v in vals)
+
+_dashboard_cache = (None, 0.0, None)  # (key, monotonic ts, result)
+
 def dashboard_stats(now=None):
-    """Today (PKT), failures, sources, 7-day files/active-users."""
+    """Today (PKT), failures, sources, 7/30-day activity, WoW,
+    top files, open tickets / last broadcast. Single pass over
+    the log (was 7 full scans); all legacy keys preserved.
+    Cached <=10s: admin-panel refresh taps shouldn't rescan the
+    whole history; the key covers log/users/counts identity+size,
+    hit/failure generation, tickets/broadcasts/blocked/revoked
+    sizes and the PKT day, so real changes show immediately."""
+    global _dashboard_cache
     now = time.time() if now is None else now
+    _key = (_pkt_day_num(now), id(STORE.get("log")),
+            len(STORE.get("log", [])), id(STORE.get("users")),
+            len(STORE.get("users", {})), id(STORE.get("counts")),
+            len(STORE.get("counts", {})), _store_gen,
+            STORE.get("failures", 0),
+            len(STORE.get("tickets", [])),
+            len(STORE.get("broadcasts", [])),
+            len(STORE.get("blocked", [])),
+            len(STORE.get("revoked", [])))
+    _cached_key, _cached_at, _cached = _dashboard_cache
+    if _cached is not None and _cached_key == _key and \
+            time.monotonic() - _cached_at < 10:
+        return dict(_cached)
     today = pkt_day(now)
     users, log = STORE.get("users", {}), STORE.get("log", [])
-    todays = [e for e in log if _entry_day(e) == today]
-    hits = STORE.get("hits_by_day", {}).get(today, {})
-    fails_today = sum(STORE.get("failures_by_day", {}).get(today, {}).values())
-    sources = Counter((u.get("source") or "direct") for u in users.values())
-    days = []
     base = pkt_dt(now)
+    day_index = {(base - timedelta(days=i)).strftime("%Y-%m-%d"): i
+                 for i in range(30)}  # 0=today … 29
+    # [files, bytes, {user_ids}] per day offset 0=today..29
+    buckets = [[0, 0, set()] for _ in range(30)]
+    today_num = _pkt_day_num(now)
+    for e in log:
+        ts = e.get("ts")
+        if isinstance(ts, (int, float)) and ts:
+            i = today_num - int((ts + 18000) // 86400)
+            if not 0 <= i < 30:
+                continue
+        else:  # legacy entries with only a time string
+            i = day_index.get(_entry_day(e))
+            if i is None:
+                continue
+        b = buckets[i]
+        b[0] += 1
+        b[1] += e.get("size") or 0
+        b[2].add(str(e.get("user_id")))
+    def _window(days, offset=0):
+        sel = buckets[offset:offset + days]
+        return {"files": sum(b[0] for b in sel),
+                "bytes": sum(b[1] for b in sel),
+                "users": len(set().union(
+                    *(b[2] for b in sel))) if sel else 0}
+    last7w, prev7w = _window(7), _window(7, 7)
+    last30w = _window(30)
+    hits_by_day = STORE.get("hits_by_day", {})
+    def _hits(days):
+        d = s_ = 0
+        for i in range(days):
+            day = (base - timedelta(days=i)).strftime("%Y-%m-%d")
+            h = hits_by_day.get(day, {})
+            d += h.get("d", 0); s_ += h.get("s", 0)
+        return d, s_
+    d7, s7 = _hits(7)
+    hits = hits_by_day.get(today, {})
+    fails_today_map = STORE.get("failures_by_day", {}).get(today, {})
+    sources, new_today = Counter(), []
+    total_files = total_bytes = 0
+    for u in users.values():
+        sources[u.get("source") or "direct"] += 1
+        total_files += u.get("files", 0)
+        total_bytes += u.get("bytes", 0)
+        first_ts = u.get("first_ts")
+        if isinstance(first_ts, (int, float)) and first_ts:
+            if _pkt_day_num(first_ts) == today_num:
+                new_today.append(u)
+        elif pkt_day(u.get("first")) == today:
+            new_today.append(u)
+    days = []
     for i in range(6, -1, -1):
         day = (base - timedelta(days=i)).strftime("%Y-%m-%d")
-        entries = [e for e in log if _entry_day(e) == day]
-        days.append({"day": day, "files": len(entries),
-                     "users": len({str(e.get("user_id")) for e in entries})})
-    return {
+        days.append({"day": day, "files": buckets[i][0],
+                     "users": len(buckets[i][2]),
+                     "bytes": buckets[i][1]})
+    # Top files by downloads+streams (counts joined to log names
+    # via the by-file index; nlargest instead of sorting all counts).
+    def _top_name(key):
+        chat, _, msg = key.rpartition("_")
+        entries = _file_log_entries(chat, msg)
+        if entries and entries[-1].get("chat_id") is not None:
+            return entries[-1].get("file")
+        return key
+    total_downloads = total_streams = 0
+    candidates = []
+    for idx, (k, c) in enumerate(STORE.get("counts", {}).items()):
+        d, s_ = c.get("d", 0), c.get("s", 0)
+        total_downloads += d
+        total_streams += s_
+        if d + s_ > 0:
+            # -idx keeps insertion order on ties, like sorted()
+            candidates.append((d + s_, -idx, k, d, s_))
+    top_files = [
+        {"file": _top_name(k), "downloads": d, "streams": s_,
+         "total": total}
+        for total, _neg_idx, k, d, s_ in heapq.nlargest(5, candidates)]
+    broadcasts = STORE.get("broadcasts", [])
+    wow = None
+    if prev7w["files"]:
+        wow = round((last7w["files"] - prev7w["files"])
+                    / prev7w["files"] * 100)
+    _result = {
         "today": today,
-        "users_today": len({str(e.get("user_id")) for e in todays}),
-        "new_users_today": sum(
-            1 for u in users.values()
-            if pkt_day(u.get("first_ts") or u.get("first")) == today),
-        "files_today": len(todays),
+        "users_today": len(buckets[0][2]),
+        "new_users_today": len(new_today),
+        "returning_today": max(
+            0, len(buckets[0][2]) - len(new_today)),
+        "files_today": buckets[0][0],
+        "bytes_today": buckets[0][1],
         "downloads_today": hits.get("d", 0),
         "streams_today": hits.get("s", 0),
         "failures": STORE.get("failures", 0),
-        "failures_today": fails_today,
+        "failures_today": sum(fails_today_map.values()),
+        "failure_kinds_today": Counter(
+            fails_today_map).most_common(3),
         "sources": sources.most_common(5),
+        "sources_today": Counter(
+            (u.get("source") or "direct")
+            for u in new_today).most_common(5),
         "last7": days,
+        "spark7": _sparkline([d["files"] for d in days]),
+        "files_7d": last7w["files"], "users_7d": last7w["users"],
+        "bytes_7d": last7w["bytes"],
+        "downloads_7d": d7, "streams_7d": s7,
+        "files_prev7d": prev7w["files"],
+        "wow_files_pct": wow,
+        "files_30d": last30w["files"],
+        "users_30d": last30w["users"],
+        "top_files": top_files,
+        "open_tickets": sum(
+            1 for t in STORE.get("tickets", [])
+            if t.get("status") == "open"),
+        "blocked_users": len(STORE.get("blocked", [])),
+        "revoked_links": len(STORE.get("revoked", [])),
+        "last_broadcast": broadcasts[-1] if broadcasts else None,
         "total_users": len(users),
-        "total_files": sum(u.get("files", 0) for u in users.values()),
-        "total_bytes": sum(u.get("bytes", 0) for u in users.values()),
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "total_downloads": total_downloads,
+        "total_streams": total_streams,
     }
+    _dashboard_cache = (_key, time.monotonic(), _result)
+    return dict(_result)
 
 def admin_report():
     """Clean user-wise log: one section per user, their files under them.
     Times shown in PKT."""
     users = STORE.get("users", {})
-    log = STORE.get("log", [])
     total_files = sum(u.get("files", 0) for u in users.values())
     total_bytes = sum(u.get("bytes", 0) for u in users.values())
     lines = [
@@ -5585,7 +6553,7 @@ def admin_report():
         lines.append(
             f"   {u.get('files', 0)} files · {human_size(u.get('bytes', 0))} · "
             f"last {pkt_time(u.get('last_ts') or u.get('last'))}")
-        mine = [e for e in log if str(e.get("user_id")) == uid][-5:][::-1]
+        mine = _latest_user_entries(uid, 5)
         for e in mine:
             lines.append(f"   📄 {md_escape(e.get('file'))} "
                          f"({human_size(e.get('size'))}) — "
@@ -5616,6 +6584,20 @@ def admin_home():
         or "none yet"
     week = "\n".join(f"   {d['day'][5:]}: 📂 {d['files']} · 👥 {d['users']}"
                      for d in st["last7"])
+    wow = (f" ({st['wow_files_pct']:+d}% vs prev 7d)"
+           if st.get("wow_files_pct") is not None else "")
+    kinds = " · ".join(f"{md_escape(k)} {v}"
+                        for k, v in st["failure_kinds_today"])
+    top = "\n".join(
+        f"   ⬇️{f['downloads']} ▶️{f['streams']} "
+        f"{md_escape(_short(f['file'], 34))}"
+        for f in st["top_files"][:3]) or "   none yet"
+    last_bc = st.get("last_broadcast")
+    bc_line = (f"📣 Last broadcast: ✅{last_bc.get('sent', 0)}/"
+               f"{last_bc.get('total', 0)} · "
+               f"{pkt_time(last_bc.get('ts'))}"
+               + (" · 🛑 stopped" if last_bc.get("stopped") else "")
+               ) if last_bc else "📣 Last broadcast: none yet"
     text = ("👑 **Admin Panel — Anonn File Link**\n"
             "Panel\n━━━━━━━━━━━━━━━\n"
             f"👥 **{st['total_users']}** users   📂 **{st['total_files']}** files   "
@@ -5623,10 +6605,19 @@ def admin_home():
             f"📅 **Today ({st['today']} PKT):** 👥 {st['users_today']} active "
             f"({st['new_users_today']} new) · 📂 {st['files_today']} files · "
             f"⬇️ {st['downloads_today']} downloads · ▶️ {st['streams_today']} streams\n"
-            f"⚠️ Failures: {st['failures']} total · {st['failures_today']} today\n"
+            f"⚠️ Failures: {st['failures']} total · {st['failures_today']} today"
+            + (f" ({kinds})" if kinds else "") + "\n"
             f"🧭 Sources: {src}\n"
             f"{ai_admin_line()}\n"
-            f"📈 **Last 7 days** (files · active users)\n{week}\n"
+            f"📈 **Last 7 days** {st['spark7']} — 📂 {st['files_7d']} files{wow} · "
+            f"👥 {st['users_7d']} active · ⬇️ {st['downloads_7d']} · "
+            f"▶️ {st['streams_7d']} · 📦 {human_size(st['bytes_7d'])}\n"
+            f"🗓 **30d:** 📂 {st['files_30d']} files · 👥 {st['users_30d']} active · "
+            f"🎫 {st['open_tickets']} open tickets · 🚫 {st['blocked_users']} blocked · "
+            f"🔗 {st['revoked_links']} revoked\n"
+            f"{bc_line}\n"
+            f"🏆 **Top files** (downloads · streams)\n{top}\n"
+            f"{week}\n"
             "━━━━━━━━━━━━━━━\nPick a section 👇")
     buttons = [
         [Button.inline(f"👥 Users ({st['total_users']})", b"adm:users:0"),
@@ -5667,8 +6658,7 @@ def _file_button(e):
 def admin_user(uid, page=0, per_page=8):
     uid = str(uid)
     u = STORE.get("users", {}).get(uid, {})
-    mine = [e for e in STORE.get("log", [])
-            if str(e.get("user_id")) == uid][::-1]
+    mine = list(reversed(_user_log_entries(uid)))
     chunk, page, pages = paginate(mine, page, per_page)
     handle = f" (@{u['username']})" if u.get("username") else ""
     name = u.get("name", uid)
@@ -5683,22 +6673,22 @@ def admin_user(uid, page=0, per_page=8):
         uid_int = -1
     if uid_int in ADMIN_IDS:
         lines.append("👑 Owner (permanent)")  # label as text, not a button
-    elif uid_int in STORE.get("admins", []):
+    elif uid_int in _store_set("admins"):
         lines.append("👑 Admin")
-    if uid_int in STORE.get("blocked", []):
+    if is_blocked(uid_int):
         lines.append("🚫 Blocked")
     lines += ["", "Tap a file to fetch it 👇" if mine else "No files yet."]
     buttons = [_file_button(e) for e in chunk]
     if pages > 1:
         buttons.append(_page_nav(f"adm:up:{uid}", page, pages))
     if uid_int not in ADMIN_IDS:
-        if uid_int in STORE.get("admins", []):
+        if uid_int in _store_set("admins"):
             buttons.append([Button.inline("⛔ Remove Admin",
                             f"adm:demote:{uid}".encode())])
         else:
             buttons.append([Button.inline("👑 Make Admin",
                             f"adm:promote:{uid}".encode())])
-        if uid_int in STORE.get("blocked", []):
+        if is_blocked(uid_int):
             buttons.append([Button.inline("✅ Unblock User",
                             f"adm:unblock:{uid}".encode())])
         else:
@@ -5709,8 +6699,11 @@ def admin_user(uid, page=0, per_page=8):
     return "\n".join(lines), buttons
 
 def admin_recent(page=0, per_page=8):
-    log = STORE.get("log", [])[::-1]
-    chunk, page, pages = paginate(log, page, per_page)
+    log = STORE.get("log", [])
+    pages = max(1, (len(log) + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), pages - 1))
+    start = len(log) - page * per_page
+    chunk = log[max(0, start - per_page):start][::-1]
     lines = ["🕘 **Recent files**", "Panel > Recent Files",
              "━━━━━━━━━━━━━━━", f"Page {page+1}/{pages} · {len(log)} files"]
     buttons = []
@@ -5727,18 +6720,15 @@ def admin_recent(page=0, per_page=8):
     return "\n".join(lines), buttons
 
 def _find_log(chat_id, message_id):
-    for e in reversed(STORE.get("log", [])):
-        if str(e.get("chat_id")) == str(chat_id) and \
-                str(e.get("message_id")) == str(message_id):
-            return e
-    return None
+    entries = _file_log_entries(chat_id, message_id)
+    return entries[-1] if entries else None
 
 def admin_file(chat_id, message_id):
     e = _find_log(chat_id, message_id)
     if not e:
-        text, buttons = error_view(
-            "⚠️ That log entry is no longer available.")
-        return text, buttons + [[Button.inline("🏠 Panel", b"adm:home")]]
+        # One Back only — never error_view's Back + a Panel below it.
+        return ("⚠️ That log entry is no longer available.",
+                [[Button.inline("🔙 Panel", b"adm:home")]])
     meta = {"chat_id": e["chat_id"], "message_id": e["message_id"],
             "name": e["file"], "size": e["size"], "mime": e.get("mime")}
     link = direct_link(meta) if PUBLIC_BASE_URL else ""
@@ -5769,10 +6759,16 @@ def search_logs(query, page=0, per_page=8):
         if q in uid or q in (u.get("name") or "").lower() or \
                 q in (u.get("username") or "").lower():
             hits.append(("user", uid, u))
-    for e in reversed(STORE.get("log", [])):
-        if q in (e.get("file") or "").lower() or q in str(e.get("user_id")) \
-                or q in (e.get("user") or "").lower() \
-                or q in (e.get("username") or "").lower():
+    idx = _log_index()
+    log = STORE.get("log", [])
+    if idx["search"] is None or len(idx["search"]) != len(log):
+        # Built lazily on first search, then kept in sync on append
+        # by _idx_add; lowercasing the whole history per search was
+        # the cost. Non-dict entries get an empty haystack.
+        idx["search"] = [_search_haystack(e) if isinstance(e, dict)
+                         else "" for e in log]
+    for e, haystack in zip(reversed(log), reversed(idx["search"])):
+        if q in haystack:
             hits.append(("file", e, None))
     total = len(hits)
     hits = hits[:200]
@@ -5802,8 +6798,9 @@ def search_logs(query, page=0, per_page=8):
         nav.append(Button.inline("⬅️ Prev", f"adm:sp:{page-1}".encode()))
     if page < pages - 1:
         nav.append(Button.inline("➡️ Next", f"adm:sp:{page+1}".encode()))
-    nav.append(Button.inline("🏠 Panel", b"adm:home"))
-    buttons.append(nav)
+    if nav:
+        buttons.append(nav)
+    buttons.append([Button.inline("🔙 Panel", b"adm:home")])
     return "\n".join(lines)[:4000], buttons, total
 
 # ------------------------------------------------------------- Batch mode
@@ -5949,13 +6946,27 @@ def _schedule_batch_flush(key, delay):
         delay, lambda: _spawn(flush_batch(key), "batch flush"))
 
 # ------------------------------------------------------------- Broadcast
-# Admin-only composer: compose -> audience -> preview -> test/confirm
-# -> progress edits + Stop. Never sends to blocked users.
-_broadcast = {}        # admin_id -> {stage, text, audience}
+# Admin-only composer: compose -> audience -> preview -> FINAL
+# confirm (count + ETA + duplicate warning) -> progress + Stop.
+# Never sends to blocked users. A stopped/interrupted send keeps
+# its remaining recipients (checkpointed into pending state), so
+# Resume continues exactly where it left off — no re-sends.
+_broadcast = {}        # admin_id -> {stage, text, audience, remaining}
 _broadcast_stop = set()  # admin_ids who tapped Stop mid-send
-BROADCAST_DELAY = 0.05   # ~20/sec max
+_broadcast_sending = set()  # admins with a send in flight (no doubles)
+# Telegram tolerates ~30 msg/s for bots; 20/s leaves headroom for
+# normal replies/alerts sharing the same token. Env-clamped 1..25.
+BROADCAST_MAX_PER_SEC = _env_int("BROADCAST_MAX_PER_SEC", 20, 1, 25)
+BROADCAST_DELAY = 1.0 / BROADCAST_MAX_PER_SEC
+BROADCAST_FLOOD_MAX_WAITS = _env_int(
+    "BROADCAST_FLOOD_MAX_WAITS", 5, 1, 20)
+BROADCAST_AUDIENCES = ("all", "active30")
+
+def _bc_kind(kind):
+    return kind if kind in BROADCAST_AUDIENCES else "all"
 
 def broadcast_audience(kind="all", now=None):
+    kind = _bc_kind(kind)
     now = time.time() if now is None else now
     blocked = set(STORE.get("blocked", []))
     out = []
@@ -5973,15 +6984,37 @@ def broadcast_audience(kind="all", now=None):
         out.append(uid_int)
     return sorted(out)
 
+def broadcast_warnings(text, now=None):
+    """Duplicate / too-recent warnings for the confirm screen."""
+    now = time.time() if now is None else now
+    out = []
+    past = STORE.get("broadcasts", [])
+    if past:
+        last = past[-1]
+        age = now - (last.get("ts") or 0)
+        if last.get("text") and text and last["text"] == text \
+                and age < 600:
+            out.append("⚠️ **Same text** was broadcast "
+                       f"{human_duration(age)} ago — duplicate?")
+        elif age < 3600:
+            out.append("⚠️ Last broadcast was "
+                       f"{human_duration(age)} ago.")
+    return out
+
 def broadcast_preview_view(admin_id):
     state = _broadcast.get(admin_id, {})
-    kind = state.get("audience", "all")
+    kind = _bc_kind(state.get("audience", "all"))
     audience = broadcast_audience(kind)
     label = "All users" if kind == "all" else "Active (30d)"
+    warnings = broadcast_warnings(state.get("text", ""))
+    warn = ("\n" + "\n".join(warnings)) if warnings else ""
     text = ("📣 **Broadcast preview**\nPanel > Broadcast\n"
             "━━━━━━━━━━━━━━━\n"
             f"👥 Audience: **{label}** — {len(audience)} recipient(s) "
-            "(blocked excluded)\n\n"
+            "(blocked excluded)\n"
+            f"⏱ ETA ~{human_duration(BROADCAST_DELAY * len(audience))} "
+            f"at {BROADCAST_MAX_PER_SEC}/s · "
+            f"{len(state.get('text', ''))} chars{warn}\n\n"
             f"{state.get('text', '')}\n\n"
             "Send a test to yourself first, or confirm to send.")
     buttons = [
@@ -5993,40 +7026,117 @@ def broadcast_preview_view(admin_id):
     ]
     return text, buttons
 
+def broadcast_confirm_view(admin_id):
+    """Final gate: exact count/ETA re-computed now, warnings
+    repeated, one unmistakable send button. Resume reuses it
+    with the remaining count."""
+    state = _broadcast.get(admin_id, {})
+    resume = state.get("stage") in ("stopped", "confirm") \
+        and state.get("remaining")
+    if resume:
+        blocked = set(STORE.get("blocked", []))
+        count = len([u for u in state["remaining"]
+                     if u not in blocked])
+        title = "📣 **Resume broadcast?**"
+        send_label = f"📣 Resume to {count}"
+    else:
+        kind = _bc_kind(state.get("audience", "all"))
+        count = len(broadcast_audience(kind))
+        title = "📣 **Send broadcast?**"
+        send_label = f"📣 Send to {count}"
+    warnings = broadcast_warnings(state.get("text", ""))
+    warn = ("\n" + "\n".join(warnings)) if warnings else ""
+    empty = ("\n⛔ Audience is empty — nothing to send."
+             if not count else "")
+    text = (f"{title}\nPanel > Broadcast > Confirm\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"👥 **{count} recipient(s)** (blocked excluded) · "
+            f"⏱ ETA ~{human_duration(BROADCAST_DELAY * count)} "
+            f"at {BROADCAST_MAX_PER_SEC}/s{warn}{empty}\n\n"
+            f"{_short(state.get('text', ''), 500)}\n\n"
+            "This cannot be unsent. Stop pauses it; Resume "
+            "continues with whoever is left.")
+    buttons = []
+    if count:
+        buttons.append([Button.inline(
+            send_label, b"bc:resume" if resume else b"bc:send")])
+    buttons.append([Button.inline("🔙 Preview", b"bc:preview"),
+                    Button.inline("✖️ Cancel", b"bc:cancel")])
+    return text, buttons
+
 def broadcast_compose_view():
     return ("📣 **Broadcast**\nPanel > Broadcast\n━━━━━━━━━━━━━━━\n"
             "Send the message text now. Next you'll pick the audience "
             "and preview it before anything is sent. (/cancel to abort)",
             [[Button.inline("✖️ Cancel", b"bc:cancel"),
-              Button.inline("🏠 Panel", b"adm:home")]])
+              Button.inline("🔙 Panel", b"adm:home")]])
 
 async def send_broadcast(admin_id, text, audience, sender=None,
-                         progress=None, delay=BROADCAST_DELAY,
-                         sleep=None):
-    """Rate-limited (~20/s), FloodWait-aware, stoppable.
-    `sender(uid, text)` is injectable for tests; default uses client."""
+                         progress=None, delay=None, sleep=None,
+                         audience_kind=None):
+    """Rate-limited, FloodWait-aware, stoppable, resumable.
+    `sender(uid, text)` is injectable for tests; default uses
+    client. delay=None -> BROADCAST_DELAY (explicit 0 = tests).
+    Result carries `remaining` (never-attempted recipients) and
+    the text, both kept in the permanent broadcast log so a
+    stopped send can resume even after a restart. One send per
+    admin at a time: a double-tap raises instead of double-sending."""
+    if admin_id in _broadcast_sending:
+        raise ValueError("broadcast already sending")
+    _broadcast_sending.add(admin_id)
+    try:
+        return await _send_broadcast(
+            admin_id, text, audience, sender, progress,
+            BROADCAST_DELAY if delay is None else delay, sleep,
+            audience_kind)
+    finally:
+        _broadcast_sending.discard(admin_id)
+
+async def _send_broadcast(admin_id, text, audience, sender,
+                          progress, delay, sleep, audience_kind):
     sleep = sleep or asyncio.sleep
     if sender is None:
         async def sender(uid, msg):
             await _client.send_message(uid, msg)
     blocked = set(STORE.get("blocked", []))
-    targets = [u for u in audience if u not in blocked]
+    seen, targets = set(), []
+    for uid in audience or []:
+        try:
+            uid = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if uid not in blocked and uid not in seen:
+            seen.add(uid)
+            targets.append(uid)
     sent = failed = 0
     stopped = False
+    attempted = set()
     started = time.time()
     for i, uid in enumerate(targets):
         if admin_id in _broadcast_stop or _shutting_down:
-            stopped = True  # parked: draft stays in pending state
+            stopped = True  # parked: remaining stays resumable
             break
+        attempted.add(uid)
+        flood_waits = 0
         while True:
             try:
                 await sender(uid, text)
                 sent += 1
                 break
             except FloodWaitError as e:
-                # Capped sleep: a huge wait re-waits on retry, and
-                # Stop/shutdown stay responsive in between.
-                await sleep(floodwait_delay(e, cap=900, buffer=1))
+                flood_waits += 1
+                if flood_waits > BROADCAST_FLOOD_MAX_WAITS:
+                    failed += 1  # give up on this one, keep going
+                    break
+                # Sleep in short slices so Stop/shutdown stay
+                # responsive instead of waiting out a huge wait.
+                wait = floodwait_delay(e, cap=900, buffer=1)
+                while wait > 0:
+                    step = min(5, wait)
+                    await sleep(step)
+                    wait -= step
+                    if admin_id in _broadcast_stop or _shutting_down:
+                        break
                 if admin_id in _broadcast_stop or _shutting_down:
                     stopped = True
                     break
@@ -6036,19 +7146,37 @@ async def send_broadcast(admin_id, text, audience, sender=None,
                 break
         if stopped:
             break
-        if progress and (i + 1) % 10 == 0:
-            eta = delay * (len(targets) - i - 1)
-            try:
-                await progress(sent, failed, len(targets), eta)
-            except Exception as e:
-                _log_exc("broadcast progress", e)
+        state = _broadcast.get(admin_id)
+        if isinstance(state, dict):
+            state["remaining"] = targets[i + 1:]
+        if (i + 1) % 10 == 0 or i + 1 == len(targets):
+            # Checkpoint remaining recipients for crash-resume.
+            if isinstance(state, dict):
+                try:
+                    persist_pending()
+                except Exception as e:
+                    _log_exc("broadcast checkpoint", e)
+            if progress:
+                eta = delay * (len(targets) - i - 1)
+                try:
+                    await progress(sent, failed, len(targets), eta)
+                except Exception as e:
+                    _log_exc("broadcast progress", e)
         if delay and i + 1 < len(targets):
             await sleep(delay)
+    remaining = [u for u in targets if u not in attempted]
+    if stopped and attempted and len(attempted) <= len(targets):
+        # The in-flight recipient during a FloodWait-stop may or
+        # may not have received it; it stays attempted (no dup).
+        pass
+    kind = _bc_kind(audience_kind or _broadcast.get(
+        admin_id, {}).get("audience", "all"))
     result = {"time": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
               "ts": time.time(), "admin_id": admin_id,
-              "audience": _broadcast.get(admin_id, {}).get("audience", "all"),
+              "audience": kind, "text": (text or "")[:3500],
               "total": len(targets), "sent": sent, "failed": failed,
-              "stopped": stopped, "seconds": round(time.time() - started, 1)}
+              "stopped": stopped, "remaining": remaining,
+              "seconds": round(time.time() - started, 1)}
     with _lock:
         STORE.setdefault("broadcasts", []).append(result)
         _record_admin_action(
@@ -6056,7 +7184,8 @@ async def send_broadcast(admin_id, text, audience, sender=None,
             detail={"audience": result["audience"],
                     "total": result["total"], "sent": result["sent"],
                     "failed": result["failed"],
-                    "stopped": result["stopped"]})
+                    "stopped": result["stopped"],
+                    "remaining": len(remaining)})
         save_store(STORE)
     sync_log_async()
     return result
@@ -6128,7 +7257,8 @@ async def open_support_ticket(event, text):
     await event.reply(
         f"💬 **Ticket {ticket['id']} opened.**\n"
         "An admin will reply here — keep this chat open.",
-        buttons=[[Button.inline("❓ Help", b"ui:help")]])
+        buttons=with_back([[Button.inline("❓ Help", b"ui:help")]],
+                          event.sender_id))
     return ticket
 
 # --------------------------------------------------- Free bot requests
@@ -6219,9 +7349,7 @@ def inline_results(builder, sender_id, query=""):
         buttons=[Button.url("⚡ Open Bot — send a file",
                             bot_link("src_inline"))],
     )]
-    mine = [e for e in STORE.get("log", [])
-            if str(e.get("user_id")) == str(sender_id)
-            and e.get("chat_id") is not None][-10:][::-1]
+    mine = _latest_user_entries(sender_id, 10, need_chat=True)
     for e in mine:
         if q and q not in (e.get("file") or "").lower():
             continue
@@ -6240,7 +7368,7 @@ def inline_results(builder, sender_id, query=""):
     return results
 
 async def on_inline(event):
-    if event.sender_id in STORE.get("blocked", []) or (
+    if is_blocked(event.sender_id) or (
             ALLOWED and event.sender_id not in ALLOWED
             and not is_admin(event.sender_id)):
         await event.answer([], cache_time=0, private=True)
@@ -6253,14 +7381,24 @@ async def on_inline(event):
 _pw_awaiting = {}   # sender_id -> (chat_id, message_id, expiry_ts)
 
 def _meta_owned(chat_id, message_id, user_id):
-    for e in reversed(STORE.get("log", [])):
-        if str(e.get("chat_id")) == str(chat_id) \
-                and str(e.get("message_id")) == str(message_id) \
-                and str(e.get("user_id")) == str(user_id):
+    for e in reversed(_file_log_entries(chat_id, message_id)):
+        if str(e.get("user_id")) == str(user_id):
             return {"chat_id": e["chat_id"], "message_id": e["message_id"],
                     "name": e["file"], "size": e["size"],
                     "mime": e.get("mime")}
     return None
+
+def _carry_variant(meta, chat_id, message_id):
+    """Copy password/expiry from the cached result variant (the
+    message the user actually tapped) onto an owned meta, so
+    inner-ZIP links keep the parent's protection. Call only
+    after ownership is proven."""
+    cached = _result_metas.get((str(chat_id), str(message_id)))
+    if cached:
+        for key in ("pw_salt", "pw_hash", "exp"):
+            if cached.get(key):
+                meta[key] = cached[key]
+    return meta
 
 async def _send_private(event, text, buttons=None):
     if _client is not None:
@@ -6279,8 +7417,71 @@ async def _edit_or_send(event, text, buttons=None):
             pass
     await _send_private(event, text, buttons=buttons)
 
+# Callback grammar: Telegram caps callback_data at 64 bytes and
+# every button this bot mints matches one shape below. Anything
+# else is fuzz: answered and dropped with NO failure record and
+# NO log line, so malformed callbacks can't churn the permanent
+# log / failure counters. Value-level checks (expiry choice,
+# audience, language, ownership, admin) still run in-handler.
+CALLBACK_MAX_BYTES = 64
+_CB_EXACT = frozenset({
+    "ob:skip", "ob:done", "ui:family", "ui:help", "ui:password",
+    "ui:mylinks", "ui:status", "ui:top", "ui:lang", "ui:sendfile",
+    "ui:ai", "ui:support", "ui:request_bot", "ui:retry",
+    "ui:home", "ui:cancel", "batch:finish", "batch:cancel",
+    "my:cancelrevoke", "adm:broadcast", "adm:search", "adm:home",
+    "adm:users", "adm:recent", "bc:stop", "bc:cancel",
+    "bc:preview", "bc:test", "bc:confirm", "bc:send",
+    "bc:resume"})
+_CB_CHAT = r"-?[1-9][0-9]{0,19}"  # chat ids may be negative
+_CB_MSG = r"[1-9][0-9]{0,19}"     # message ids are positive
+_CB_UID = r"[1-9][0-9]{0,18}"     # user ids are positive
+_CB_PAGE = r"[0-9]{1,6}"
+_CB_PATTERNS = tuple(re.compile(p) for p in (
+    r"ob:[0-9]{1,2}",
+    r"ui:help:[a-z_]{1,32}",
+    r"ui:lang:[a-z]{2}",
+    rf"opt:(?:more|less|pw|exp):{_CB_CHAT}:{_CB_MSG}",
+    rf"opt:expval:{_CB_CHAT}:{_CB_MSG}:[0-9]{{1,12}}",
+    rf"ai:sum:{_CB_CHAT}:{_CB_MSG}",
+    rf"my:(?:revoke|restore|revokeok):{_CB_CHAT}:{_CB_MSG}",
+    rf"zip:p:{_CB_CHAT}:{_CB_MSG}:{_CB_PAGE}",
+    rf"zip:e:{_CB_CHAT}:{_CB_MSG}:{_CB_PAGE}:{_CB_PAGE}",
+    rf"zip:[sx]:{_CB_CHAT}:{_CB_MSG}",
+    r"sup:reply:[0-9]{1,10}",
+    r"bc:aud:[a-z0-9_]{1,16}",
+    rf"adm:(?:sp|users|recent):{_CB_PAGE}",
+    rf"adm:up:{_CB_UID}:{_CB_PAGE}",
+    rf"adm:u:{_CB_UID}",
+    rf"adm:(?:f|get):{_CB_CHAT}:{_CB_MSG}",
+    rf"adm:(?:promote|demote|block|unblock):{_CB_UID}",
+    rf"adm:cf:(?:promote|demote|block):{_CB_UID}",
+))
+
+def _parse_uid(value):
+    """Positive Telegram user id from callback text, else None.
+    ASCII digits only (int() accepts '+1', ' 1 ', '1_0' and
+    non-ASCII digits); negative/zero/oversized rejected."""
+    if not isinstance(value, str) \
+            or not re.fullmatch(r"[0-9]{1,19}", value):
+        return None
+    uid = int(value)
+    return uid if 0 < uid <= 2 ** 63 - 1 else None
+
+def _valid_callback_data(data):
+    if not isinstance(data, str) or not data \
+            or len(data.encode("utf-8", "replace")) \
+            > CALLBACK_MAX_BYTES:
+        return False
+    if data in _CB_EXACT:
+        return True
+    return any(p.fullmatch(data) for p in _CB_PATTERNS)
+
 async def on_callback(event):
-    if event.sender_id in STORE.get("blocked", []):
+    if not _bounded_int(getattr(event, "sender_id", None),
+                        1, 2 ** 63 - 1):
+        return
+    if is_blocked(event.sender_id):
         await event.answer(tu(event.sender_id, "err_blocked"),
                            alert=True)
         return
@@ -6289,13 +7490,27 @@ async def on_callback(event):
         await event.answer(tu(event.sender_id, "err_private"),
                            alert=True)
         return
+    # Callback data is client-supplied: never trust it, never let
+    # invalid UTF-8 crash the handler, and drop fuzz (oversized /
+    # off-grammar) silently — no failure record, no log churn,
+    # no language seeding for a button we never minted.
+    raw = getattr(event, "data", None)
+    if isinstance(raw, bytes):
+        if len(raw) > CALLBACK_MAX_BYTES:
+            await event.answer()
+            return
+        data = raw.decode("utf-8", "replace")
+    elif isinstance(raw, str):
+        data = raw
+    else:
+        await event.answer()
+        return
+    if not _valid_callback_data(data):
+        await event.answer()
+        return
     # First contact may be a button tap: seed default language
     # before rendering (a ui:lang:<code> tap below still overrides).
     await ensure_default_lang(event)
-    # Callback data is client-supplied: never trust it, and never let
-    # invalid UTF-8 crash the handler.
-    data = event.data.decode("utf-8", "replace") \
-        if isinstance(event.data, bytes) else str(event.data)
     try:
         # ---- generic UI / help / support entry ----
         if data.startswith("ob:"):
@@ -6317,6 +7532,8 @@ async def on_callback(event):
             elif data.startswith("ui:help:"):
                 text, buttons = help_topic_view(
                     data.split(":", 2)[2], event.sender_id)
+            elif data == "ui:password":
+                text, buttons = password_links_view(event.sender_id)
             elif data == "ui:mylinks":
                 text, buttons = mylinks_view(event.sender_id)
             elif data == "ui:status":
@@ -6336,11 +7553,11 @@ async def on_callback(event):
                     f"{SEP}\n"
                     + tu(event.sender_id, "sendfile_body"),
                     [[Button.inline(
-                        tu(event.sender_id, "topic_zip"),
-                        b"ui:help:zip"),
-                      Button.inline(
                         tu(event.sender_id, "topic_batch"),
-                        b"ui:help:batch")],
+                        b"ui:help:batch"),
+                      Button.inline(
+                        tu(event.sender_id, "password_links"),
+                        b"ui:password")],
                      [Button.inline(tu(event.sender_id, "help"),
                                     b"ui:help")]])
             elif data == "ui:ai":
@@ -6386,7 +7603,7 @@ async def on_callback(event):
             _known_screen = data in (
                 "ui:family", "ui:help", "ui:mylinks", "ui:status",
                 "ui:top", "ui:lang", "ui:sendfile", "ui:ai",
-                "ui:support", "ui:request_bot") \
+                "ui:support", "ui:request_bot", "ui:password") \
                 or data.startswith("ui:help:")
             _home_screen = not _known_screen \
                 or data.startswith("ui:lang:")
@@ -6395,6 +7612,8 @@ async def on_callback(event):
                 # with_back strips any Back the view already had,
                 # so handler + view can never double it.
                 buttons = with_back(buttons, event.sender_id)
+            else:
+                buttons = strip_back(buttons)  # root: zero Back
             await _edit_or_send(event, text, buttons)
             return
         # ---- batch Finish / Cancel ----
@@ -6474,8 +7693,7 @@ async def on_callback(event):
                     f"📂 {md_escape(meta['name'])}\n"
                     "✍️ Send the password in this chat\n"
                     "🔑 I'll reply with a protected link",
-                    buttons=[[Button.inline("✖️ Cancel",
-                                            b"ui:cancel")]])
+                    buttons=with_back([], event.sender_id))
                 return
             if kind == "exp":
                 await event.answer()
@@ -6483,14 +7701,14 @@ async def on_callback(event):
                     event,
                     f"⏳ **Expiry for {md_escape(meta['name'])}**\n"
                     "Pick how long the new link stays alive:",
-                    buttons=[[
+                    buttons=with_back([[
                         Button.inline("24 hours",
                             f"opt:expval:{chat_id}:{message_id}:86400".encode()),
                         Button.inline("7 days",
                             f"opt:expval:{chat_id}:{message_id}:604800".encode()),
                         Button.inline("♾ Forever",
                             f"opt:expval:{chat_id}:{message_id}:0".encode()),
-                    ], [Button.inline("✖️ Cancel", b"ui:cancel")]])
+                    ]], event.sender_id))
                 return
             if kind == "expval":
                 seconds = int(parts[4])
@@ -6592,6 +7810,8 @@ async def on_callback(event):
                 else:
                     revoked.discard(key)
                 STORE["revoked"] = sorted(revoked)
+                _record_set_change("revoked", key,
+                                   action == "revokeok")
                 _record_admin_action(
                     event.sender_id,
                     "revoke" if action == "revokeok" else "restore",
@@ -6620,6 +7840,7 @@ async def on_callback(event):
                 await event.answer(tu(event.sender_id, "err_not_yours"),
                                        alert=True)
                 return
+            _carry_variant(meta, chat_id, message_id)
             if not is_zip(meta.get("name"), meta.get("mime")):
                 await event.answer("📦 Preview works for .zip files.",
                                    alert=True)
@@ -6634,8 +7855,7 @@ async def on_callback(event):
                     f"📦 {md_escape(meta['name'])}\n"
                     "✍️ Send a name to search for\n"
                     "     e.g. `movie`",
-                    buttons=[[Button.inline("✖️ Cancel",
-                                            b"ui:cancel")]])
+                    buttons=with_back([], event.sender_id))
                 return
             page = 0
             if action == "x":
@@ -6697,21 +7917,42 @@ async def on_callback(event):
             return
         # broadcast composer
         if data == "adm:broadcast" or data.startswith("bc:"):
-            if data in ("adm:broadcast", "bc:cancel"):
-                _broadcast_stop.discard(event.sender_id)
-                if data == "bc:cancel":
-                    _broadcast.pop(event.sender_id, None)
-                    await event.answer("Broadcast cancelled.")
-                    text, buttons = admin_home()
+            if data == "bc:stop":
+                _broadcast_stop.add(event.sender_id)
+                await event.answer("🛑 Stopping after the current send…")
+                return
+            if event.sender_id in _broadcast_sending:
+                # Double-taps / stale buttons during a send can
+                # never start a second one.
+                await event.answer(
+                    "📣 Broadcast already sending — Stop first.",
+                    alert=True)
+                return
+            if data == "adm:broadcast":
+                state = _broadcast.get(event.sender_id)
+                if state and state.get("stage") in (
+                        "stopped", "confirm") \
+                        and state.get("remaining"):
+                    # This IS the confirm screen: arm bc:resume.
+                    state["stage"] = "confirm"
+                    persist_pending()
+                    await event.answer()
+                    text, buttons = broadcast_confirm_view(
+                        event.sender_id)
                 else:
+                    _broadcast_stop.discard(event.sender_id)
                     _broadcast[event.sender_id] = {"stage": "compose"}
                     await event.answer()
                     text, buttons = broadcast_compose_view()
                 await _edit_or_send(event, text, buttons)
                 return
-            if data == "bc:stop":
-                _broadcast_stop.add(event.sender_id)
-                await event.answer("🛑 Stopping after the current send…")
+            if data == "bc:cancel":
+                _broadcast_stop.discard(event.sender_id)
+                _broadcast.pop(event.sender_id, None)
+                persist_pending()
+                await event.answer("Broadcast cancelled.")
+                text, buttons = admin_home()
+                await _edit_or_send(event, text, buttons)
                 return
             state = _broadcast.get(event.sender_id)
             if not state or not state.get("text"):
@@ -6719,7 +7960,21 @@ async def on_callback(event):
                                    alert=True)
                 return
             if data.startswith("bc:aud:"):
-                state["audience"] = data.split(":", 2)[2]
+                kind = data.split(":", 2)[2]
+                if kind not in BROADCAST_AUDIENCES:
+                    await event.answer("⚠️ Unknown audience.",
+                                       alert=True)
+                    return
+                state["audience"] = kind
+                state["stage"] = "preview"
+                state.pop("remaining", None)
+                await event.answer()
+                text, buttons = broadcast_preview_view(event.sender_id)
+                await _edit_or_send(event, text, buttons)
+                return
+            if data == "bc:preview":
+                # Back to preview disarms send/resume: the final
+                # confirm screen must be shown again first.
                 state["stage"] = "preview"
                 await event.answer()
                 text, buttons = broadcast_preview_view(event.sender_id)
@@ -6733,9 +7988,52 @@ async def on_callback(event):
                         "🧪 **Broadcast test**\n\n" + state["text"])
                 return
             if data == "bc:confirm":
-                audience = broadcast_audience(
-                    state.get("audience", "all"))
+                # Final gate only — sending needs bc:send/bc:resume
+                # from the confirm screen (exact count + ETA).
+                # Stage becomes "confirm" even for a stopped send
+                # (remaining preserved): that is what arms resume.
+                state["stage"] = "confirm"
+                persist_pending()
+                await event.answer()
+                text, buttons = broadcast_confirm_view(
+                    event.sender_id)
+                await _edit_or_send(event, text, buttons)
+                return
+            if data in ("bc:send", "bc:resume"):
+                # Only the final confirm screen arms sending.
+                # A crafted/stale bc:send from compose, audience
+                # or preview stage (or bc:resume from stopped)
+                # must never skip the exact-count confirm gate.
+                resume = data == "bc:resume"
+                if state.get("stage") != "confirm":
+                    await event.answer(
+                        "📣 Preview and confirm first.", alert=True)
+                    return
+                if resume:
+                    if not state.get("remaining"):
+                        await event.answer(
+                            "📣 Nothing to resume.", alert=True)
+                        return
+                    audience = list(state["remaining"])
+                else:
+                    if state.get("remaining"):
+                        await event.answer(
+                            "📣 Resume the stopped broadcast "
+                            "instead.", alert=True)
+                        return
+                    audience = broadcast_audience(
+                        state.get("audience", "all"))
+                blocked = set(STORE.get("blocked", []))
+                audience = [u for u in audience if u not in blocked]
+                if not audience:
+                    await event.answer(
+                        "⛔ Audience is empty — nothing sent.",
+                        alert=True)
+                    return
                 _broadcast_stop.discard(event.sender_id)
+                state["stage"] = "sending"
+                state["remaining"] = list(audience)
+                persist_pending()
                 await event.answer("📣 Sending…")
                 await _edit_or_send(
                     event,
@@ -6749,19 +8047,42 @@ async def on_callback(event):
                         f"✅ {sent} sent · ⚠️ {failed} failed · "
                         f"{sent + failed}/{total} · ETA {human_duration(eta)}",
                         [[Button.inline("🛑 Stop", b"bc:stop")]])
-                result = await send_broadcast(
-                    event.sender_id, state["text"], audience,
-                    progress=_progress)
-                _broadcast.pop(event.sender_id, None)
+                try:
+                    result = await send_broadcast(
+                        event.sender_id, state["text"], audience,
+                        progress=_progress,
+                        audience_kind=state.get("audience", "all"))
+                except ValueError:
+                    await event.answer(
+                        "📣 Broadcast already sending.", alert=True)
+                    return
                 _broadcast_stop.discard(event.sender_id)
+                if result["stopped"] and result["remaining"]:
+                    state["stage"] = "stopped"
+                    state["remaining"] = result["remaining"]
+                    persist_pending()
+                    buttons = [
+                        [Button.inline(
+                            f"📣 Resume to {len(result['remaining'])}",
+                            b"bc:confirm")],
+                        [Button.inline("✖️ Cancel", b"bc:cancel"),
+                         Button.inline("🔙 Panel", b"adm:home")]]
+                else:
+                    _broadcast.pop(event.sender_id, None)
+                    persist_pending()
+                    buttons = [[Button.inline("🔙 Panel",
+                                               b"adm:home")]]
                 await _edit_or_send(
                     event,
                     f"📣 **Broadcast {'stopped' if result['stopped'] else 'done'}**\n"
                     f"✅ {result['sent']} sent · ⚠️ {result['failed']} failed · "
                     f"👥 {result['total']} audience ({result['audience']})\n"
-                    f"⏱ Took {human_duration(result['seconds'])} · "
+                    + (f"⏸ {len(result['remaining'])} left — "
+                       "Resume continues from there.\n"
+                       if result["remaining"] else "")
+                    + f"⏱ Took {human_duration(result['seconds'])} · "
                     f"{pkt_time(result['ts'])}",
-                    [[Button.inline("🏠 Panel", b"adm:home")]])
+                    buttons)
                 return
             await event.answer()
             return
@@ -6799,6 +8120,9 @@ async def on_callback(event):
                                    alert=True)
                 return
             action, uid = data.split(":")[1], data.split(":")[2]
+            if _parse_uid(uid) is None:
+                await event.answer("⚠️ Invalid user.", alert=True)
+                return
             u = STORE.get("users", {}).get(uid, {})
             label = {"promote": ("Make admin?", "👑 Make Admin"),
                      "demote": ("Remove admin?", "⛔ Remove Admin"),
@@ -6819,21 +8143,49 @@ async def on_callback(event):
                                    alert=True)
                 return
             if data.startswith("adm:cf:"):
-                _, _, action, uid_s = data.split(":", 3)
+                parts = data.split(":")
+                if len(parts) != 4:
+                    await event.answer("⚠️ Invalid action.",
+                                       alert=True)
+                    return
+                action, uid_s = parts[2], parts[3]
+                # Whitelist: an unknown action must NEVER fall
+                # through to a default (it used to unblock).
+                if action not in ("promote", "demote", "block"):
+                    await event.answer("⚠️ Invalid action.",
+                                       alert=True)
+                    return
             else:
-                action, uid_s = "unblock", data.split(":")[2]
-            uid = int(uid_s)
-            admins = set(STORE.get("admins", []))
-            blocked = set(STORE.get("blocked", []))
-            if action == "promote":
-                admins.add(uid)
-            elif action == "demote":
-                admins.discard(uid)
-            elif action == "block":
-                blocked.add(uid)
-            else:
-                blocked.discard(uid)
+                parts = data.split(":")
+                if len(parts) != 3:
+                    await event.answer("⚠️ Invalid action.",
+                                       alert=True)
+                    return
+                action, uid_s = "unblock", parts[2]
+            uid = _parse_uid(uid_s)
+            if uid is None:
+                await event.answer("⚠️ Invalid user.", alert=True)
+                return
+            if uid in ADMIN_IDS and action in ("demote", "block"):
+                await event.answer(
+                    "⛔ The owner can't be demoted or blocked.",
+                    alert=True)
+                return
             with _lock:
+                admins = set(STORE.get("admins", []))
+                blocked = set(STORE.get("blocked", []))
+                if action == "promote":
+                    admins.add(uid)
+                    _record_set_change("admins", uid, True)
+                elif action == "demote":
+                    admins.discard(uid)
+                    _record_set_change("admins", uid, False)
+                elif action == "block":
+                    blocked.add(uid)
+                    _record_set_change("blocked", uid, True)
+                else:  # unblock, the only remaining whitelist entry
+                    blocked.discard(uid)
+                    _record_set_change("blocked", uid, False)
                 STORE["admins"] = sorted(admins)
                 STORE["blocked"] = sorted(blocked)
                 _record_admin_action(event.sender_id, action, target=uid)
@@ -6863,6 +8215,15 @@ async def on_callback(event):
             return
         await event.edit(text, buttons=buttons)
         await event.answer()
+    except (ValueError, IndexError, KeyError, TypeError):
+        # Pure parse/shape error from client-supplied data:
+        # answer and drop it. No failure record, no log line —
+        # fuzz must not churn the permanent log. (Grammar above
+        # should already have caught these; this is the net.)
+        try:
+            await event.answer()
+        except Exception:
+            pass
     except Exception as e:
         print(f"Callback error: {e!r}", file=sys.stderr)
         record_failure("callback")
@@ -6874,6 +8235,7 @@ async def on_callback(event):
 
 
 _rate = {}
+_rate_sweep_at = 0.0
 
 # ------------------------------------------------------ Channel-admin mode
 # Bot added as admin in a channel + /enablechannel posted there ->
@@ -6977,8 +8339,8 @@ async def on_channel_message(event):
         return
     _channel_done.add(key)
     if len(_channel_done) > 2000:
-        _channel_done.clear()
-        _channel_done.add(key)
+        for _old in list(_channel_done)[:500]:
+            _channel_done.discard(_old)
     meta = {"chat_id": event.chat_id, "message_id": message.id,
             "name": file.name or f"file_{message.id}",
             "size": file.size or 0, "mime": file.mime_type}
@@ -7002,7 +8364,7 @@ async def _guest_handler(parsed):
     stream a file from a chat the bot has no access to, so answer
     with a one-tap path into the bot (honest, no fake link)."""
     uid = parsed.get("from_id")
-    if uid in STORE.get("blocked", []):
+    if is_blocked(uid):
         return
     if ALLOWED and uid not in ALLOWED:
         return
@@ -7095,8 +8457,7 @@ async def _links_topic(event):
                 topics[key] = tid
                 save_store(STORE)
         if tid:
-            mine = [e for e in STORE.get("log", [])
-                    if str(e.get("user_id")) == str(event.sender_id)][-10:]
+            mine = _latest_user_entries(event.sender_id, 10)[::-1]
             items = [f"{e.get('file')} ({human_size(e.get('size'))})"
                      for e in mine] or ["No links yet"]
             await botapi10.send_rich(
@@ -7109,20 +8470,31 @@ async def _links_topic(event):
 async def process_file(event, message):
     """Link one file message; batch-aware in private chats."""
     if True:
+        if not PUBLIC_BASE_URL:
+            # Checked BEFORE quota: a server-setup failure must
+            # never burn the user's rate-limit allowance.
+            record_failure("links_unavailable")
+            text, buttons = error_view(
+                "⚠️ Links aren't available right now — the server is "
+                "still being set up. Please try again shortly.")
+            await event.reply(text, buttons=buttons)
+            return
         if not is_admin(event.sender_id):
             now = time.time()
-            hits = rate_hits(event.sender_id, now)
-            if len(hits) >= RATE_LIMIT:
-                _rate[event.sender_id] = hits
-                text, buttons = rate_limit_view(event.sender_id, now)
+            allowed, reason, retry_after = rate_check(
+                event.sender_id, now)
+            if reason == "burst" and (
+                    _batches.get((event.chat_id, event.sender_id))
+                    or {}).get("explicit"):
+                allowed = True  # deliberate /batch: burst-exempt,
+                # sustained window cap still applies
+            if not allowed:
+                text, buttons = rate_limit_view(
+                    event.sender_id, now, reason=reason,
+                    retry_after=retry_after)
                 await event.reply(text, buttons=buttons)
                 return
-            hits.append(now)
-            _rate[event.sender_id] = hits
-            if len(_rate) > 10000:
-                for k in [k for k, v in _rate.items()
-                          if not v or now - v[-1] >= RATE_WINDOW]:
-                    _rate.pop(k, None)
+            rate_record(event.sender_id, now)
         file = message.file
         name = (file.name if file else None) or f"file_{message.id}"
         size = file.size if file else 0
@@ -7133,14 +8505,8 @@ async def process_file(event, message):
             "size": size,
             "mime": file.mime_type if file else None,
         }
-        if not PUBLIC_BASE_URL:
-            record_failure("links_unavailable")
-            text, buttons = error_view(
-                "⚠️ Links aren't available right now — the server is "
-                "still being set up. Please try again shortly.")
-            await event.reply(text, buttons=buttons)
-            return
-        display, uname = record_use(event, name, size, meta)
+        display, uname = await asyncio.to_thread(
+            record_use, event, name, size, meta)
         cache_message_from_event(meta, message)
         link = direct_link(meta)
         safe_name = md_escape(name)
@@ -7218,7 +8584,7 @@ async def process_file(event, message):
         return
 
 async def on_message(event):
-    if event.sender_id in STORE.get("blocked", []):
+    if is_blocked(event.sender_id):
         return  # silent drop: no reply-spam / FloodWait bait
     message = event.message
     text = (message.text or "").strip()
@@ -7306,8 +8672,11 @@ async def on_message(event):
                     "⚠️ That ZIP is no longer in your links.")
                 await event.reply(text_e, buttons=buttons_e)
                 return
+            _carry_variant(meta, chat_id, message_id)
             query = text[:64]
             _zip_queries[(event.sender_id, chat_id, message_id)] = query
+            while len(_zip_queries) > 1000:  # bounded, oldest first
+                _zip_queries.pop(next(iter(_zip_queries)), None)
             try:
                 entries, truncated = await zip_fetch_entries(meta)
             except ZipPreviewError as e:
@@ -7484,6 +8853,21 @@ async def on_message(event):
             return
         arg = text.split(maxsplit=1)[1].strip() \
             if len(text.split(maxsplit=1)) > 1 else ""
+        _bc_cur = _broadcast.get(event.sender_id) or {}
+        if event.sender_id in _broadcast_sending or (
+                _bc_cur.get("stage") in ("stopped", "confirm")
+                and _bc_cur.get("remaining")):
+            if event.sender_id not in _broadcast_sending:
+                _bc_cur["stage"] = "confirm"  # confirm screen shown
+                persist_pending()
+            view, buttons = broadcast_confirm_view(event.sender_id)
+            await event.reply(
+                "⏸ A broadcast is "
+                + ("sending" if event.sender_id
+                   in _broadcast_sending else "stopped")
+                + " — resume or cancel it first.\n\n" + view,
+                buttons=buttons)
+            return
         if arg:
             _broadcast[event.sender_id] = {
                 "stage": "audience", "text": arg[:3500], "audience": "all"}
@@ -7529,7 +8913,7 @@ async def on_message(event):
             view, buttons = lang_picker_view(event.sender_id)
         await event.reply(view, buttons=buttons); return
     if cmd == "/share":
-        await event.reply("📤 Share Anonn File Link 👇", buttons=[[Button.url(tu(event.sender_id, "share"), share_bot_url("src_share_cmd"))],[back_button(event.sender_id)]]); return
+        await event.reply("📤 Share Anonn File Link 👇", buttons=with_back([[Button.url(tu(event.sender_id, "share"), share_bot_url("src_share_cmd"))]], event.sender_id)); return
     if cmd == "/status":
         view, buttons = status_view(event.sender_id)
         await event.reply(view, buttons=buttons)
@@ -7542,7 +8926,8 @@ async def on_message(event):
     if cmd == "/start":
         parts = text.split(maxsplit=1)
         if len(parts) > 1:
-            record_source(event, parts[1].split()[0])
+            await asyncio.to_thread(
+                record_source, event, parts[1].split()[0])
         u=STORE.get("users",{}).get(str(event.sender_id),{})
         if not u.get("onboarded") and not is_returning(event.sender_id) and not is_admin(event.sender_id):
             view, buttons = onboarding_view(event.sender_id,1)
