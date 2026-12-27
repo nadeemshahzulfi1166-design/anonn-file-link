@@ -96,7 +96,9 @@ service (long polling for updates + HTTP server for links, one process).
 | `PUBLIC_BASE_URL` | yes | — |
 | `PORT` | no | `8080` |
 | `LINK_SECRET` | no | derived from token |
-| `ADMIN_USER_IDS` | owner /admin | — |
+| `ADMIN_USER_IDS` | owner /admin + support/request DMs (alias `OWNER_ID`) | — |
+| `SUPPORT_INGEST_URL` + `SUPPORT_INGEST_SECRET` | no | forward support tickets + bot requests/suggestions to Anonn Support ingest (preferred) |
+| `SUPPORT_BOT_TOKEN` + `SUPPORT_CHAT_ID` | no | fallback forward via Support bot `sendMessage` card; owner DM used if forwarding unset/fails |
 | `GITHUB_LOG_TOKEN` (alias `LOG_TOKEN`) | permanent log | local-only |
 | `GITHUB_LOG_REPO` (alias `LOG_REPO`) | permanent log | anonn-file-link-log |
 | `SESSION_FILE` | no | `anonn` |

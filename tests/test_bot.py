@@ -1494,7 +1494,7 @@ for _entry in bot.BOTS:
                and "src_filelink_family" in b[1]
                for row in _fb for b in row), _entry
 assert "🟢 live" in _ft and "🕐 soon" in _ft
-assert _fb[-2] == [("💡 Request a free bot", b"ui:request_bot")]
+assert _fb[-2] == [("💡 Request a bot / Suggestions", b"ui:request_bot")]
 assert "Didn't find what you want?" in _ft
 assert "Request it free below" in _ft
 assert _back_count(_fb) == 1
@@ -3044,7 +3044,7 @@ print("i18n auto-default tests passed")
 _reset()
 # Renamed tile, full-width, only on the family screen (not start/help).
 assert bot.family_view(42)[1][-2] == [
-    ("💡 Request a free bot", b"ui:request_bot")]
+    ("💡 Request a bot / Suggestions", b"ui:request_bot")]
 assert "Didn't find what you want?" in bot.family_view(42)[0]
 for _view in (bot.start_view(42), bot.help_view(42),
               bot.status_view(42), bot.support_prompt_view(42)):
@@ -3062,7 +3062,7 @@ assert "no guarantee of course" in bot.tr("en", "request_bot_prompt")
 assert bot.tr("en", "request_bot_done") == \
     "I'll try to make it in time, but no guarantee — it's free 💡"
 bot.set_lang(42, "es")
-assert bot.family_view(42)[1][-2][0][0] == "💡 Pide un bot gratis"
+assert bot.family_view(42)[1][-2][0][0] == "💡 Pedir bot / Sugerencias"
 assert "¿No encontraste lo que buscas?" in bot.family_view(42)[0]
 assert not any(b[1] == b"ui:request_bot"
                for row in bot.start_view(42)[1] for b in row)
@@ -3217,7 +3217,7 @@ for _code, _flag, _name in bot.LANGS:
     assert len(bot.STRINGS[_code]["request_bot"]) <= 32, _code
     assert bot.STRINGS[_code]["family_request"]
     assert bot.STRINGS[_code]["password_links"].startswith("🔐 ")
-assert bot.tr("en", "request_bot") == "💡 Request a free bot"
+assert bot.tr("en", "request_bot") == "💡 Request a bot / Suggestions"
 _reset()
 print("UX back-audit/password-links tests passed")
 
@@ -3890,3 +3890,180 @@ assert bot.find_ticket("#S-0002")["status"] == "open"
 _dm.fail_users = set()
 _reset()
 print("owner DM notify + reply relay tests passed")
+
+# --- owner DM config robustness (misnamed env = silent zero DMs) ---
+assert bot._parse_id_env(("OWNER_ID",), {"OWNER_ID": "123"}) == {123}
+assert bot._parse_id_env(("ADMIN_USER_IDS", "OWNER_IDS"),
+                         {"ADMIN_USER_IDS": "1, 2;3", "OWNER_IDS": "[4]"}) == {1, 2, 3, 4}
+assert bot._parse_id_env(("OWNER_ID",), {"OWNER_ID": "@name"}) == set()
+assert bot.tr("en", "request_bot") == "💡 Request a bot / Suggestions"
+assert "Suggestions for existing bots are welcome" in bot.tr("en", "request_bot_prompt")
+_reset(); bot.OWNER_IDS = set(); bot.ADMIN_IDS = set()
+bot._client = _DmClient()
+assert asyncio.run(bot.notify_owner_dm(
+    "support", "#S-9999", 42, "U", None, "help", bot.time.time(),
+    b"sup:reply:9999")) == 0
+assert bot.STORE["owner_dm_last"]["ok"] is False
+assert "no owner configured" in bot.STORE["owner_dm_last"]["error"]
+assert "NOT CONFIGURED" in bot.admin_home()[0]
+assert bot.startup_self_check()["owner_dm_recipients"] == 0
+# OWNER_* env ids win over admin list; DM actually sent to owner
+bot.OWNER_IDS = {7}; bot.ADMIN_IDS = {1}
+assert asyncio.run(bot.notify_owner_dm(
+    "bot_request", "#B-9999", 42, "U", None, "idea", bot.time.time(),
+    b"req:reply:9999")) == 1
+assert [s[0] for s in bot._client.sent] == [7]
+assert bot.STORE["owner_dm_last"]["ok"] is True
+bot.OWNER_IDS = set(); _reset()
+print("owner DM config + suggestions tile tests passed")
+
+# --- forward support tickets / bot requests to Anonn Support ---
+import json as _json2
+_SUPPORT_ENV = ("SUPPORT_INGEST_URL", "SUPPORT_INGEST_SECRET",
+                "SUPPORT_BOT_TOKEN", "SUPPORT_CHAT_ID")
+_saved_support_env = {k: os.environ.get(k) for k in _SUPPORT_ENV}
+_real_urlopen = bot.urllib.request.urlopen
+_forward_calls = []
+
+class _FakeResp:
+    def __init__(self, status=200, body=b'{"ok": true}'):
+        self.status = status; self._body = body
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n=-1): return self._body
+    def getcode(self): return self.status
+
+def _fake_urlopen(req, timeout=None):
+    _forward_calls.append((req, timeout))
+    return _FakeResp()
+
+def _clear_support_env():
+    for _k in _SUPPORT_ENV:
+        os.environ.pop(_k, None)
+
+try:
+    # unset env -> False, no network call attempted
+    _clear_support_env(); _forward_calls.clear()
+    bot.urllib.request.urlopen = _fake_urlopen
+    assert bot.forward_to_support(
+        "support", "#S-0001", 42, "U", "u_name", "help") is False
+    assert _forward_calls == []
+    # partial env (url without secret, token without chat) -> False
+    os.environ["SUPPORT_INGEST_URL"] = "https://support.example/ingest"
+    assert bot.forward_to_support(
+        "support", "#S-0001", 42, "U", None, "help") is False
+    _clear_support_env()
+    os.environ["SUPPORT_BOT_TOKEN"] = "support-token"
+    assert bot.forward_to_support(
+        "support", "#S-0001", 42, "U", None, "help") is False
+    assert _forward_calls == []
+    # ingest route: exact payload, secret header, POST, timeout 5;
+    # kind names normalize to support / bot_request
+    _clear_support_env()
+    os.environ["SUPPORT_INGEST_URL"] = "https://support.example/ingest"
+    os.environ["SUPPORT_INGEST_SECRET"] = "ingest-secret"
+    os.environ["SUPPORT_BOT_TOKEN"] = "support-token"
+    os.environ["SUPPORT_CHAT_ID"] = "777"
+    _forward_calls.clear()
+    assert bot.forward_to_support(
+        "bot-request", "#B-0007", 42, "U Ser", "u_name",
+        "make a renamer") is True
+    assert len(_forward_calls) == 1  # ingest wins over token route
+    _req, _timeout = _forward_calls[0]
+    assert _req.full_url == "https://support.example/ingest"
+    assert _req.get_method() == "POST" and _timeout == 5
+    _headers = {k.lower(): v for k, v in _req.headers.items()}
+    assert _headers["x-anonn-secret"] == "ingest-secret"
+    assert _headers["content-type"] == "application/json"
+    _payload = _json2.loads(_req.data)
+    assert _payload["source_bot"] == "file-link"
+    assert _payload["kind"] == "bot_request"
+    assert _payload["ref"] == "#B-0007"
+    assert _payload["user_id"] == 42
+    assert _payload["name"] == "U Ser"
+    assert _payload["username"] == "u_name"
+    assert _payload["text"] == "make a renamer"
+    assert isinstance(_payload["ts"], float) and _payload["ts"] > 0
+    assert "ingest-secret" not in _req.data.decode()
+    _forward_calls.clear()
+    assert bot.forward_to_support(
+        "support", "#S-0009", 43, "V", None, "broken") is True
+    _payload = _json2.loads(_forward_calls[0][0].data)
+    assert _payload["kind"] == "support"
+    assert _payload["username"] == ""
+    # support-token fallback: Bot API sendMessage via that token,
+    # clean card tagged for this bot
+    _clear_support_env()
+    os.environ["SUPPORT_BOT_TOKEN"] = "support-token"
+    os.environ["SUPPORT_CHAT_ID"] = "777"
+    _forward_calls.clear()
+    assert bot.forward_to_support(
+        "suggestion", "#B-0008", 42, "U Ser", "u_name",
+        "add dark mode") is True
+    _req, _timeout = _forward_calls[0]
+    assert _req.full_url == ("https://api.telegram.org/"
+                             "botsupport-token/sendMessage")
+    assert _req.get_method() == "POST" and _timeout == 5
+    _sent = _json2.loads(_req.data)
+    assert _sent["chat_id"] == 777
+    assert "🔗 Anonn File Link" in _sent["text"]
+    assert "#B-0008" in _sent["text"]
+    assert "U Ser (@u_name) (42)" in _sent["text"]
+    assert "add dark mode" in _sent["text"]
+    assert "support-token" not in _sent["text"]
+    # failure -> False, never raises (even if the error text would
+    # contain the secret/token, it is not propagated or logged)
+    def _boom(req, timeout=None):
+        raise OSError("down: ingest-secret support-token")
+    bot.urllib.request.urlopen = _boom
+    _clear_support_env()
+    os.environ["SUPPORT_INGEST_URL"] = "https://support.example/ingest"
+    os.environ["SUPPORT_INGEST_SECRET"] = "ingest-secret"
+    assert bot.forward_to_support(
+        "support", "#S-0010", 42, "U", None, "help") is False
+    _clear_support_env()
+    os.environ["SUPPORT_BOT_TOKEN"] = "support-token"
+    os.environ["SUPPORT_CHAT_ID"] = "777"
+    assert bot.forward_to_support(
+        "support", "#S-0010", 42, "U", None, "help") is False
+    # non-2xx ingest / Bot API ok:false -> False
+    bot.urllib.request.urlopen = \
+        lambda req, timeout=None: _FakeResp(500, b"no")
+    _clear_support_env()
+    os.environ["SUPPORT_INGEST_URL"] = "https://support.example/ingest"
+    os.environ["SUPPORT_INGEST_SECRET"] = "ingest-secret"
+    assert bot.forward_to_support(
+        "support", "#S-0011", 42, "U", None, "help") is False
+    bot.urllib.request.urlopen = lambda req, timeout=None: _FakeResp(
+        200, b'{"ok": false, "description": "chat not found"}')
+    _clear_support_env()
+    os.environ["SUPPORT_BOT_TOKEN"] = "support-token"
+    os.environ["SUPPORT_CHAT_ID"] = "777"
+    assert bot.forward_to_support(
+        "support", "#S-0011", 42, "U", None, "help") is False
+    # wiring: forward success skips the owner DM and returns 1;
+    # forward failure keeps the existing owner-DM fallback
+    _reset(); bot.OWNER_IDS = {7}; bot.ADMIN_IDS = set()
+    bot._client = _DmClient()
+    bot.urllib.request.urlopen = _fake_urlopen
+    _clear_support_env()
+    os.environ["SUPPORT_INGEST_URL"] = "https://support.example/ingest"
+    os.environ["SUPPORT_INGEST_SECRET"] = "ingest-secret"
+    assert asyncio.run(bot.notify_owner_dm(
+        "support", "#S-0012", 42, "U", None, "help",
+        bot.time.time(), b"sup:reply:12")) == 1
+    assert bot._client.sent == []  # owner DM skipped
+    bot.urllib.request.urlopen = _boom
+    assert asyncio.run(bot.notify_owner_dm(
+        "bot_request", "#B-0012", 42, "U", None, "idea",
+        bot.time.time(), b"req:reply:12")) == 1
+    assert [s[0] for s in bot._client.sent] == [7]  # fallback DM
+finally:
+    bot.urllib.request.urlopen = _real_urlopen
+    for _k, _v in _saved_support_env.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
+    bot.OWNER_IDS = set(); _reset()
+print("support forward tests passed")

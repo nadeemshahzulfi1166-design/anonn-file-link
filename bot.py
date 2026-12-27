@@ -19,7 +19,17 @@ Optional:
     ALLOWED_USER_IDS     comma-separated Telegram user IDs; empty = everyone
     DATA_FILE            metadata store path, default: data.json
     SESSION_FILE         Telethon session path, default: anonn.session
-    ADMIN_USER_IDS       owner user IDs for /admin
+    ADMIN_USER_IDS       owner user IDs for /admin + support/request
+                         DMs (aliases OWNER_ID/OWNER_IDS/ADMIN_IDS)
+    SUPPORT_INGEST_URL + SUPPORT_INGEST_SECRET
+                         optional: forward support tickets and bot
+                         requests/suggestions to the Anonn Support
+                         bot ingest endpoint (preferred route)
+    SUPPORT_BOT_TOKEN + SUPPORT_CHAT_ID
+                         optional fallback: send those cards via the
+                         Support bot token to that chat instead;
+                         owner DM is used when forwarding is unset
+                         or fails
     GITHUB_LOG_TOKEN     permanent-log repo token (alias LOG_TOKEN)
     GITHUB_LOG_REPO      permanent-log repo (alias LOG_REPO)
     ANTHROPIC_API_KEY    optional: Claude chat replies to text messages
@@ -167,10 +177,27 @@ EXTRA_BOT_TOKENS = list(dict.fromkeys(
 ALLOWED = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
-# Owner(s) allowed to use /admin (stats + file log). Set ADMIN_USER_IDS on host.
-ADMIN_IDS = {
-    int(x) for x in os.environ.get("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x
-}
+# Owner(s) allowed to use /admin (stats + file log) and receive
+# support / bot-request DMs. Canonical env: ADMIN_USER_IDS.
+# Aliases accepted because hosts/users commonly set OWNER_ID
+# instead -- with only the canonical name read, a misnamed env
+# silently meant ZERO DM recipients (the "msgs stay in bot, no
+# DM" bug). Parsing is forgiving: any separator, brackets, junk
+# tokens ignored instead of crashing startup on int().
+def _parse_id_env(names, environ=None):
+    environ = os.environ if environ is None else environ
+    ids = set()
+    for name in names:
+        for tok in re.split(r"[^0-9]+", str(environ.get(name, ""))):
+            if tok:
+                ids.add(int(tok))
+    return ids
+
+OWNER_IDS = _parse_id_env(
+    ("OWNER_ID", "OWNER_IDS", "OWNER_USER_ID", "OWNER_USER_IDS"))
+ADMIN_IDS = _parse_id_env(
+    ("ADMIN_USER_IDS", "ADMIN_IDS", "ADMIN_ID", "ADMIN_USER_ID")
+) | OWNER_IDS
 
 # ------------------------------------------------- Anonn bot catalog
 # Single source of truth for cross-promo, fields aligned with the
@@ -253,7 +280,7 @@ def request_bot_button(uid=None):
     """Short full-width tile (All Anonn Bots screen only); the
     family screen text carries the "Didn't find…" explanation."""
     label = tu(uid, "request_bot") if uid is not None \
-        else "💡 Request a free bot"
+        else "💡 Request a bot / Suggestions"
     return [Button.inline(label, b"ui:request_bot")]
 
 def _button_data(b):
@@ -1072,6 +1099,12 @@ def startup_self_check(probe_log=False):
             ("TELEGRAM_API_ID", API_ID),
             ("TELEGRAM_API_HASH", API_HASH)) if not v]
         check["public_base_url"] = bool(PUBLIC_BASE_URL)
+        _recips = owner_recipients()
+        check["owner_dm_recipients"] = len(_recips)
+        if not _recips:
+            check["owner_dm"] = ("NOT CONFIGURED: set ADMIN_USER_IDS "
+                                 "(or OWNER_ID) on the host -- support/"
+                                 "request DMs have nowhere to go")
         store = globals().get("STORE") or {}
         check["store"] = {
             "users": len(store.get("users", {}))
@@ -5357,8 +5390,8 @@ LANG_CODES = frozenset(code for code, _flag, _name in LANGS)
 # to English via tr() until translated.
 STRINGS = {
  "en": {
-  "request_bot": "💡 Request a free bot",
-  "request_bot_prompt": "💡 Got a bot idea? Don't be shy — ask! It's free. I'll try to make it in time, but no guarantee of course.\n✍️ Describe your bot idea in one message",
+  "request_bot": "💡 Request a bot / Suggestions",
+  "request_bot_prompt": "💡 Got a bot idea? Don't be shy — ask! It's free. I'll try to make it in time, but no guarantee of course. Suggestions for existing bots are welcome too!\n✍️ Describe your bot idea in one message",
   "request_bot_done": "I'll try to make it in time, but no guarantee — it's free 💡",
   "request_bot_limit": "💡 You already requested a bot today.\n⏳ One request per day — try again tomorrow.",
   "request_bot_cancelled": "💡 Bot request cancelled.",
@@ -5404,8 +5437,8 @@ STRINGS = {
   "password_links_pick": "👇 Tap a file to protect it",
   "password_links_empty": "📭 No files yet — send one first,\n     then come back here"},
  "es": {
-  "request_bot": "💡 Pide un bot gratis",
-  "request_bot_prompt": "💡 ¿Tienes una idea de bot? ¡No seas tímido, pide! Es gratis. Intentaré hacerlo a tiempo, pero sin garantía, por supuesto.\n✍️ Describe tu idea de bot en un mensaje",
+  "request_bot": "💡 Pedir bot / Sugerencias",
+  "request_bot_prompt": "💡 ¿Tienes una idea de bot? ¡No seas tímido, pide! Es gratis. Intentaré hacerlo a tiempo, pero sin garantía, por supuesto. ¡Las sugerencias para bots existentes también son bienvenidas!\n✍️ Describe tu idea de bot en un mensaje",
   "request_bot_done": "Intentaré hacerlo a tiempo, pero sin garantía — es gratis 💡",
   "request_bot_limit": "💡 Ya pediste un bot hoy.\n⏳ Un pedido por día — inténtalo mañana.",
   "request_bot_cancelled": "💡 Pedido de bot cancelado.",
@@ -5455,8 +5488,8 @@ STRINGS = {
   "topic_ai": "🤖 IA: resumir y preguntar",
   "topic_support": "💬 Soporte", "topic_terms": "📜 Términos"},
  "hi": {
-  "request_bot": "💡 मुफ़्त बॉट माँगें",
-  "request_bot_prompt": "💡 बॉट का कोई आइडिया है? शर्माएँ नहीं — माँगें! यह मुफ़्त है। मैं समय पर बनाने की कोशिश करूँगा, लेकिन ज़ाहिर है कोई गारंटी नहीं।\n✍️ अपने बॉट का आइडिया एक संदेश में बताएँ",
+  "request_bot": "💡 बॉट माँगें / सुझाव",
+  "request_bot_prompt": "💡 बॉट का कोई आइडिया है? शर्माएँ नहीं — माँगें! यह मुफ़्त है। मैं समय पर बनाने की कोशिश करूँगा, लेकिन ज़ाहिर है कोई गारंटी नहीं। मौजूदा बॉट्स के लिए सुझाव भी स्वागत योग्य हैं!\n✍️ अपने बॉट का आइडिया एक संदेश में बताएँ",
   "request_bot_done": "मैं समय पर बनाने की कोशिश करूँगा, लेकिन कोई गारंटी नहीं — यह मुफ़्त है 💡",
   "request_bot_limit": "💡 आप आज पहले ही एक बॉट माँग चुके हैं।\n⏳ दिन में एक अनुरोध — कल फिर कोशिश करें।",
   "request_bot_cancelled": "💡 बॉट अनुरोध रद्द किया गया।",
@@ -5503,8 +5536,8 @@ STRINGS = {
   "topic_ai": "🤖 AI सारांश और सवाल", "topic_support": "💬 सहायता",
   "topic_terms": "📜 शर्तें"},
  "ar": {
-  "request_bot": "💡 اطلب بوتًا مجانًا",
-  "request_bot_prompt": "💡 لديك فكرة بوت؟ لا تخجل — اطلب! إنه مجاني. سأحاول صنعه في الوقت، لكن بلا ضمان بالطبع.\n✍️ صِف فكرة البوت في رسالة واحدة",
+  "request_bot": "💡 اطلب بوتًا / اقتراحات",
+  "request_bot_prompt": "💡 لديك فكرة بوت؟ لا تخجل — اطلب! إنه مجاني. سأحاول صنعه في الوقت، لكن بلا ضمان بالطبع. الاقتراحات للبوتات الحالية مرحب بها أيضًا!\n✍️ صِف فكرة البوت في رسالة واحدة",
   "request_bot_done": "سأحاول صنعه في الوقت، لكن بلا ضمان — إنه مجاني 💡",
   "request_bot_limit": "💡 لقد طلبت بوتًا اليوم بالفعل.\n⏳ طلب واحد في اليوم — حاول غدًا.",
   "request_bot_cancelled": "💡 أُلغي طلب البوت.",
@@ -5552,8 +5585,8 @@ STRINGS = {
   "topic_ai": "🤖 الذكاء الاصطناعي: تلخيص وسؤال",
   "topic_support": "💬 الدعم", "topic_terms": "📜 الشروط"},
  "ru": {
-  "request_bot": "💡 Запросить бота бесплатно",
-  "request_bot_prompt": "💡 Есть идея бота? Не стесняйтесь — просите! Это бесплатно. Постараюсь сделать вовремя, но, конечно, без гарантии.\n✍️ Опишите идею бота одним сообщением",
+  "request_bot": "💡 Запросить бота / Предложения",
+  "request_bot_prompt": "💡 Есть идея бота? Не стесняйтесь — просите! Это бесплатно. Постараюсь сделать вовремя, но, конечно, без гарантии. Предложения по существующим ботам тоже приветствуются!\n✍️ Опишите идею бота одним сообщением",
   "request_bot_done": "Постараюсь сделать вовремя, но без гарантии — это бесплатно 💡",
   "request_bot_limit": "💡 Вы уже запрашивали бота сегодня.\n⏳ Один запрос в день — попробуйте завтра.",
   "request_bot_cancelled": "💡 Запрос бота отменён.",
@@ -5603,8 +5636,8 @@ STRINGS = {
   "topic_ai": "🤖 ИИ: кратко и спросить",
   "topic_support": "💬 Поддержка", "topic_terms": "📜 Условия"},
  "pt": {
-  "request_bot": "💡 Peça um bot grátis",
-  "request_bot_prompt": "💡 Tem uma ideia de bot? Não seja tímido — peça! É grátis. Vou tentar fazer a tempo, mas sem garantia, claro.\n✍️ Descreva sua ideia de bot em uma mensagem",
+  "request_bot": "💡 Pedir bot / Sugestões",
+  "request_bot_prompt": "💡 Tem uma ideia de bot? Não seja tímido — peça! É grátis. Vou tentar fazer a tempo, mas sem garantia, claro. Sugestões para bots existentes também são bem-vindas!\n✍️ Descreva sua ideia de bot em uma mensagem",
   "request_bot_done": "Vou tentar fazer a tempo, mas sem garantia — é grátis 💡",
   "request_bot_limit": "💡 Você já pediu um bot hoje.\n⏳ Um pedido por dia — tente amanhã.",
   "request_bot_cancelled": "💡 Pedido de bot cancelado.",
@@ -5653,8 +5686,8 @@ STRINGS = {
   "topic_ai": "🤖 IA: resumir e perguntar",
   "topic_support": "💬 Suporte", "topic_terms": "📜 Termos"},
  "fr": {
-  "request_bot": "💡 Demander un bot gratuit",
-  "request_bot_prompt": "💡 Une idée de bot ? Ne soyez pas timide — demandez ! C'est gratuit. J'essaierai de le faire à temps, mais sans garantie, bien sûr.\n✍️ Décrivez votre idée de bot en un message",
+  "request_bot": "💡 Demander bot / Suggestions",
+  "request_bot_prompt": "💡 Une idée de bot ? Ne soyez pas timide — demandez ! C'est gratuit. J'essaierai de le faire à temps, mais sans garantie, bien sûr. Les suggestions pour les bots existants sont aussi bienvenues !\n✍️ Décrivez votre idée de bot en un message",
   "request_bot_done": "J'essaierai de le faire à temps, mais sans garantie — c'est gratuit 💡",
   "request_bot_limit": "💡 Vous avez déjà demandé un bot aujourd'hui.\n⏳ Une demande par jour — réessayez demain.",
   "request_bot_cancelled": "💡 Demande de bot annulée.",
@@ -5705,8 +5738,8 @@ STRINGS = {
   "topic_ai": "🤖 IA : résumer et demander",
   "topic_support": "💬 Support", "topic_terms": "📜 Conditions"},
  "de": {
-  "request_bot": "💡 Kostenlosen Bot anfragen",
-  "request_bot_prompt": "💡 Hast du eine Bot-Idee? Sei nicht schüchtern — frag einfach! Es ist kostenlos. Ich versuche, ihn rechtzeitig zu machen, aber natürlich ohne Garantie.\n✍️ Beschreibe deine Bot-Idee in einer Nachricht",
+  "request_bot": "💡 Bot anfragen / Vorschläge",
+  "request_bot_prompt": "💡 Hast du eine Bot-Idee? Sei nicht schüchtern — frag einfach! Es ist kostenlos. Ich versuche, ihn rechtzeitig zu machen, aber natürlich ohne Garantie. Vorschläge für bestehende Bots sind auch willkommen!\n✍️ Beschreibe deine Bot-Idee in einer Nachricht",
   "request_bot_done": "Ich versuche, ihn rechtzeitig zu machen, aber ohne Garantie — er ist kostenlos 💡",
   "request_bot_limit": "💡 Du hast heute schon einen Bot angefragt.\n⏳ Eine Anfrage pro Tag — versuch es morgen wieder.",
   "request_bot_cancelled": "💡 Bot-Anfrage abgebrochen.",
@@ -5754,8 +5787,8 @@ STRINGS = {
   "topic_ai": "🤖 KI: zusammenfassen & fragen",
   "topic_support": "💬 Support", "topic_terms": "📜 Bedingungen"},
  "tr": {
-  "request_bot": "💡 Ücretsiz bot iste",
-  "request_bot_prompt": "💡 Bir bot fikrin mi var? Çekinme — iste! Ücretsiz. Zamanında yapmaya çalışacağım, ama elbette garanti yok.\n✍️ Bot fikrini tek mesajda anlat",
+  "request_bot": "💡 Bot iste / Öneriler",
+  "request_bot_prompt": "💡 Bir bot fikrin mi var? Çekinme — iste! Ücretsiz. Zamanında yapmaya çalışacağım, ama elbette garanti yok. Mevcut botlar için öneriler de hoş karşılanır!\n✍️ Bot fikrini tek mesajda anlat",
   "request_bot_done": "Zamanında yapmaya çalışacağım, ama garanti yok — ücretsiz 💡",
   "request_bot_limit": "💡 Bugün zaten bir bot istedin.\n⏳ Günde bir istek — yarın tekrar dene.",
   "request_bot_cancelled": "💡 Bot isteği iptal edildi.",
@@ -5805,8 +5838,8 @@ STRINGS = {
   "topic_ai": "🤖 Yapay zekâ: özetle ve sor",
   "topic_support": "💬 Destek", "topic_terms": "📜 Şartlar"},
  "id": {
-  "request_bot": "💡 Minta bot gratis",
-  "request_bot_prompt": "💡 Punya ide bot? Jangan malu — minta saja! Gratis. Saya akan coba membuatnya tepat waktu, tapi tentu tanpa jaminan.\n✍️ Jelaskan ide botmu dalam satu pesan",
+  "request_bot": "💡 Minta bot / Saran",
+  "request_bot_prompt": "💡 Punya ide bot? Jangan malu — minta saja! Gratis. Saya akan coba membuatnya tepat waktu, tapi tentu tanpa jaminan. Saran untuk bot yang sudah ada juga diterima!\n✍️ Jelaskan ide botmu dalam satu pesan",
   "request_bot_done": "Saya akan coba membuatnya tepat waktu, tapi tanpa jaminan — ini gratis 💡",
   "request_bot_limit": "💡 Kamu sudah meminta bot hari ini.\n⏳ Satu permintaan per hari — coba lagi besok.",
   "request_bot_cancelled": "💡 Permintaan bot dibatalkan.",
@@ -5855,8 +5888,8 @@ STRINGS = {
   "topic_ai": "🤖 AI: ringkas & tanya",
   "topic_support": "💬 Dukungan", "topic_terms": "📜 Ketentuan"},
  "ur": {
-  "request_bot": "💡 مفت بوٹ مانگیں",
-  "request_bot_prompt": "💡 بوٹ کا کوئی آئیڈیا ہے؟ شرمائیں نہیں — مانگیں! یہ مفت ہے۔ میں وقت پر بنانے کی کوشش کروں گا، لیکن ظاہر ہے کوئی ضمانت نہیں۔\n✍️ اپنے بوٹ کا آئیڈیا ایک پیغام میں بتائیں",
+  "request_bot": "💡 بوٹ مانگیں / تجاویز",
+  "request_bot_prompt": "💡 بوٹ کا کوئی آئیڈیا ہے؟ شرمائیں نہیں — مانگیں! یہ مفت ہے۔ میں وقت پر بنانے کی کوشش کروں گا، لیکن ظاہر ہے کوئی ضمانت نہیں۔ موجودہ بوٹس کے لیے تجاویز بھی خوش آمدید ہیں!\n✍️ اپنے بوٹ کا آئیڈیا ایک پیغام میں بتائیں",
   "request_bot_done": "میں وقت پر بنانے کی کوشش کروں گا، لیکن کوئی ضمانت نہیں — یہ مفت ہے 💡",
   "request_bot_limit": "💡 آپ آج پہلے ہی ایک بوٹ کی درخواست کر چکے ہیں۔\n⏳ دن میں ایک درخواست — کل دوبارہ کوشش کریں۔",
   "request_bot_cancelled": "💡 بوٹ کی درخواست منسوخ کر دی گئی۔",
@@ -6631,6 +6664,7 @@ def admin_home():
             + (f" ({kinds})" if kinds else "") + "\n"
             f"🧭 Sources: {src}\n"
             f"{ai_admin_line()}\n"
+            f"{owner_dm_admin_line()}\n"
             f"📈 **Last 7 days** {st['spark7']} — 📂 {st['files_7d']} files{wow} · "
             f"👥 {st['users_7d']} active · ⬇️ {st['downloads_7d']} · "
             f"▶️ {st['streams_7d']} · 📦 {human_size(st['bytes_7d'])}\n"
@@ -7288,31 +7322,197 @@ def owner_dm_text(kind, ref_id, display, username, user_id, text, ts):
             "↩️ Reply to this message to answer the user directly, "
             "or tap Reply below.")
 
+def owner_recipients():
+    """Who gets support/request DMs: explicit OWNER_* env ids if
+    set, else every admin (ADMIN_USER_IDS env + promoted store
+    admins). Empty = misconfigured host; callers must surface it,
+    never silently drop the notification."""
+    if OWNER_IDS:
+        return set(OWNER_IDS)
+    return set(all_admins())
+
+def owner_dm_admin_line():
+    """Visible admin-panel status so a broken DM setup is seen,
+    not discovered from missing messages."""
+    recips = owner_recipients()
+    last = STORE.get("owner_dm_last") if isinstance(STORE, dict) else None
+    if not recips:
+        return ("📬 Owner DM: ⚠️ NOT CONFIGURED — set ADMIN_USER_IDS "
+                "(or OWNER_ID) on the host")
+    line = f"📬 Owner DM: ✅ {len(recips)} recipient(s)"
+    if isinstance(last, dict) and last.get("ok") is False:
+        line += (f" · ⚠️ last failed ({last.get('kind')} "
+                 f"{last.get('ref_id')}): {last.get('error')}")
+    return line
+
+def _note_owner_dm(ok, kind, ref_id, error=None):
+    with _lock:
+        STORE["owner_dm_last"] = {
+            "ok": bool(ok), "kind": kind, "ref_id": ref_id,
+            "error": (str(error)[:300] if error else None),
+            "ts": time.time()}
+        save_store(STORE)
+
+async def _send_owner_dm(admin_id, body, buttons):
+    """Send to a bare user id; Telethon needs a cached entity /
+    access hash for that, so on failure resolve the entity once
+    and retry before giving up."""
+    try:
+        return await _client.send_message(admin_id, body,
+                                          buttons=buttons)
+    except Exception:
+        get_entity = getattr(_client, "get_input_entity", None) \
+            or getattr(_client, "get_entity", None)
+        if get_entity is None:
+            raise
+        entity = await get_entity(admin_id)
+        return await _client.send_message(entity, body,
+                                          buttons=buttons)
+
+def _support_kind(kind):
+    """Normalize to the Support contract: support | bot_request."""
+    norm = re.sub(r"[^a-z]+", "_", str(kind or "").strip().lower())
+    norm = norm.strip("_")
+    if norm in ("bot_request", "request", "bot", "suggestion",
+                "suggestions", "free_bot_request") \
+            or "bot" in norm or "suggest" in norm:
+        return "bot_request"
+    return "support"
+
+def forward_to_support(kind, ref, user_id, name, username, text):
+    """Forward one support ticket / bot request to Anonn Support.
+
+    Preferred: POST JSON to SUPPORT_INGEST_URL with the
+    X-Anonn-Secret header (SUPPORT_INGEST_SECRET). Fallback:
+    Bot API sendMessage via SUPPORT_BOT_TOKEN to SUPPORT_CHAT_ID
+    with a clean card tagged "🔗 Anonn File Link". Sync (call via
+    asyncio.to_thread), 5s timeout, True only on success, never
+    raises, and never logs the secret or token (failure reasons
+    are deliberately not printed: a Bot API error can embed the
+    token-bearing URL). Unset/partial env = False, so the caller
+    falls back to the owner DM."""
+    try:
+        norm_kind = _support_kind(kind)
+        ts = time.time()
+        ingest_url = (os.environ.get("SUPPORT_INGEST_URL")
+                      or "").strip()
+        ingest_secret = (os.environ.get("SUPPORT_INGEST_SECRET")
+                         or "").strip()
+        if ingest_url and ingest_secret:
+            payload = {
+                "source_bot": "file-link",
+                "kind": norm_kind,
+                "ref": str(ref or ""),
+                "user_id": user_id,
+                "name": str(name or ""),
+                "username": str(username or ""),
+                "text": str(text or ""),
+                "ts": ts,
+            }
+            req = urllib.request.Request(
+                ingest_url,
+                data=json.dumps(payload).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json",
+                         "X-Anonn-Secret": ingest_secret,
+                         "User-Agent": "anonn-bots"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                resp.read(65536)
+            return status is None or 200 <= status < 300
+        support_token = (os.environ.get("SUPPORT_BOT_TOKEN")
+                         or "").strip()
+        support_chat = (os.environ.get("SUPPORT_CHAT_ID")
+                        or "").strip()
+        if support_token and support_chat:
+            title = (f"💬 Support {ref}" if norm_kind == "support"
+                     else f"💡 Bot request / suggestion {ref}")
+            handle = f" (@{username})" if username else ""
+            card = (f"🔗 Anonn File Link\n{SEP}\n"
+                    f"{title}\n"
+                    f"👤 {name or 'User'}{handle} ({user_id})\n"
+                    f"🕘 {pkt_time(ts)}\n\n"
+                    f"{str(text or '')[:3500]}")
+            try:
+                chat_id = int(support_chat)
+            except ValueError:
+                chat_id = support_chat
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{support_token}"
+                "/sendMessage",
+                data=json.dumps({"chat_id": chat_id,
+                                 "text": card}).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "anonn-bots"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                raw = resp.read(65536)
+            if status is not None and not 200 <= status < 300:
+                return False
+            try:
+                result = json.loads(raw) if raw else {}
+            except Exception:
+                result = {}
+            return not (isinstance(result, dict)
+                        and result.get("ok") is False)
+        return False
+    except Exception:
+        print("Support forward failed; falling back to owner DM",
+              file=sys.stderr)
+        return False
+
 async def notify_owner_dm(kind, ref_id, user_id, display, username,
                           text, ts, reply_data):
-    """DM every owner/admin; map each sent DM id for reply relay.
-    Best-effort per recipient: one failure never blocks the rest,
-    and the permanent log entry already exists either way.
-    Returns how many DMs were sent."""
-    if _client is None:
+    """Forward to Anonn Support first; if that succeeds, skip the
+    owner DM and return 1. Otherwise DM every owner and map each
+    sent DM id for reply relay. Best-effort per recipient: one
+    failure never blocks the rest, and the permanent log entry
+    already exists either way. Returns how many DMs were sent
+    (1 when forwarded). Zero recipients / no client / all sends
+    failing is LOUD: stderr + failure counter + a visible ⚠️
+    line on the admin panel (owner_dm_last)."""
+    try:
+        forwarded = await asyncio.to_thread(
+            forward_to_support, kind, ref_id, user_id, display,
+            username, text)
+    except Exception:
+        forwarded = False
+    if forwarded:
+        return 1
+    recips = owner_recipients()
+    if _client is None or not recips:
+        why = ("no Telegram client" if _client is None else
+               "no owner configured: set ADMIN_USER_IDS (or "
+               "OWNER_ID) on the host")
+        print(f"Owner DM NOT sent ({kind} {ref_id}): {why}",
+              file=sys.stderr)
+        record_failure(f"{kind}_notify_no_owner")
+        _note_owner_dm(False, kind, ref_id, why)
         return 0
     body = owner_dm_text(kind, ref_id, display, username, user_id,
                          text, ts)
     buttons = [[Button.inline(f"↩️ Reply {ref_id}", reply_data)]]
-    records, sent = [], 0
-    for admin_id in sorted(all_admins(), key=str):
+    records, sent, last_err = [], 0, None
+    for admin_id in sorted(recips, key=str):
         try:
-            message = await _client.send_message(
-                admin_id, body, buttons=buttons)
+            message = await _send_owner_dm(admin_id, body, buttons)
         except Exception as e:
-            print(f"Owner DM notify error ({kind} {ref_id}): {e!r}",
-                  file=sys.stderr)
+            last_err = e
+            print(f"Owner DM notify error ({kind} {ref_id}) "
+                  f"to {admin_id}: {e!r}", file=sys.stderr)
             record_failure(f"{kind}_notify")
             continue
         sent += 1
         records.append((admin_id, getattr(message, "id", None),
                         kind, ref_id, user_id))
     _record_owner_dms(records)
+    _note_owner_dm(sent > 0, kind, ref_id,
+                   None if sent else repr(last_err))
     return sent
 
 def create_support_ticket(user_id, display, username, text):
@@ -7458,7 +7658,7 @@ async def _relay_owner_reply(admin_id, kind, ref_id, text,
     else:
         record = find_bot_request(ref_id)
         header = f"💡 **Free bot request reply ({ref_id})**"
-        buttons = [[Button.inline("💡 Request a free bot",
+        buttons = [[Button.inline("💡 Request a bot / Suggestions",
                                   b"ui:request_bot")]]
         action = "bot_request_reply"
     if not record or _client is None:
