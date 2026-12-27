@@ -1457,6 +1457,7 @@ _STORE_SHAPE = (("files", {}), ("chats", {}), ("users", {}),
                 ("revoked", []), ("counts", {}), ("channels", {}),
                 ("tickets", []), ("broadcasts", []), ("ai_log", []),
                 ("admin_log", []), ("boots", []), ("pending", {}),
+                ("bot_requests", []), ("owner_dm_map", {}),
                 ("set_tombstones", {}))
 
 def load_store():
@@ -2147,6 +2148,25 @@ def load_log_from_github():
                 STORE[_k] = merged
             STORE["ticket_seq"] = max(STORE.get("ticket_seq", 0),
                                       saved.get("ticket_seq", 0))
+            STORE["bot_request_seq"] = max(
+                STORE.get("bot_request_seq", 0),
+                saved.get("bot_request_seq", 0))
+            # Owner-DM reply map: union, newest record per DM wins,
+            # so replying to an old notification still relays after
+            # a disk wipe + permanent-log restore.
+            _dm_map = {}
+            for _src in (saved.get("owner_dm_map"),
+                         STORE.get("owner_dm_map")):
+                if not isinstance(_src, dict):
+                    continue
+                for _k, _v in _src.items():
+                    if not isinstance(_v, dict):
+                        continue
+                    _old = _dm_map.get(_k)
+                    if _old is None or (_v.get("ts") or 0) >= \
+                            (_old.get("ts") or 0):
+                        _dm_map[_k] = _v
+            STORE["owner_dm_map"] = _dm_map
             STORE["channels"] = merge_channels(STORE.get("channels", {}),
                                                saved.get("channels", {}))
             ai_usage = dict(saved.get("ai_usage", {}))
@@ -2259,6 +2279,8 @@ def _log_payload_and_shards():
                    "ai_log": STORE.get("ai_log", []),
                    "admin_log": STORE.get("admin_log", []),
                    "bot_requests": STORE.get("bot_requests", []),
+                   "bot_request_seq": STORE.get("bot_request_seq", 0),
+                   "owner_dm_map": STORE.get("owner_dm_map", {}),
                    "boots": STORE.get("boots", []),
                    "pending": pending_snapshot()
                    if _pending_restored
@@ -7192,7 +7214,106 @@ async def _send_broadcast(admin_id, text, audience, sender,
 
 # -------------------------------------------------------- Support tickets
 _support_awaiting = {}        # user_id -> expiry ts
-_support_reply_awaiting = {}  # admin_id -> ticket_id
+# admin_id -> ref_id ("#S-0001" ticket / "#B-0001" bot request):
+# set by the Reply button on an owner DM, next plain message relays.
+_support_reply_awaiting = {}
+
+# ------------------------------------------- Owner DM notifications
+# Support tickets + free-bot requests notify the owner(s) by
+# personal DM from the bot (never as clutter on admin log/panel
+# screens — those keep counts only). The permanent log recording
+# (tickets / bot_requests in data.json + GitHub log) is unchanged
+# and happens BEFORE the DM, so a failed DM loses nothing.
+# Each DM's message id is mapped persistently
+# (STORE["owner_dm_map"], rides data.json + permanent log) to its
+# user/ticket/request, so the owner can simply REPLY to the DM
+# and the bot relays that reply to the original user — even
+# after a restart / disk wipe. The Reply button is the fallback.
+def _owner_dm_key(admin_id, message_id):
+    return f"{admin_id}:{message_id}"
+
+def owner_dm_lookup(admin_id, message_id):
+    """Persisted {kind, ref_id, user_id, ts} for one owner DM
+    message, or None (unknown/malformed entries never relay)."""
+    if not isinstance(message_id, int) or isinstance(message_id, bool):
+        return None
+    dm_map = STORE.get("owner_dm_map")
+    entry = dm_map.get(_owner_dm_key(admin_id, message_id)) \
+        if isinstance(dm_map, dict) else None
+    if not isinstance(entry, dict) \
+            or entry.get("kind") not in ("support", "bot_request") \
+            or not isinstance(entry.get("ref_id"), str) \
+            or not isinstance(entry.get("user_id"), int):
+        return None
+    return entry
+
+def _record_owner_dms(records):
+    """Persist [(admin_id, message_id, kind, ref_id, user_id)]."""
+    records = [r for r in records
+               if isinstance(r[1], int) and not isinstance(r[1], bool)]
+    if not records:
+        return 0
+    with _lock:
+        dm_map = STORE.get("owner_dm_map")
+        if not isinstance(dm_map, dict):
+            dm_map = STORE["owner_dm_map"] = {}
+        for admin_id, message_id, kind, ref_id, user_id in records:
+            dm_map[_owner_dm_key(admin_id, message_id)] = {
+                "kind": kind, "ref_id": ref_id,
+                "user_id": user_id, "ts": time.time()}
+        save_store(STORE)
+    sync_log_async()
+    return len(records)
+
+def _reply_to_msg_id(event):
+    """Message id this event replies to, across Telethon shapes
+    (message.reply_to_msg_id / message.reply_to.reply_to_msg_id /
+    event.reply_to_msg_id); None when not a reply."""
+    message = getattr(event, "message", None)
+    for holder in (message, getattr(message, "reply_to", None), event):
+        value = getattr(holder, "reply_to_msg_id", None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+def owner_dm_text(kind, ref_id, display, username, user_id, text, ts):
+    """Clean owner-DM body: who, when, their words, how to answer."""
+    title = (f"💬 **Support {ref_id}**" if kind == "support"
+             else f"💡 **Free bot request {ref_id}**")
+    handle = f" (@{username})" if username else ""
+    return (f"{title}\n{SEP}\n"
+            f"👤 {md_escape(display)}{handle} (`{user_id}`)\n"
+            f"🕘 {pkt_time(ts)}\n\n"
+            f"{md_escape((text or '')[:3000])}\n\n"
+            "↩️ Reply to this message to answer the user directly, "
+            "or tap Reply below.")
+
+async def notify_owner_dm(kind, ref_id, user_id, display, username,
+                          text, ts, reply_data):
+    """DM every owner/admin; map each sent DM id for reply relay.
+    Best-effort per recipient: one failure never blocks the rest,
+    and the permanent log entry already exists either way.
+    Returns how many DMs were sent."""
+    if _client is None:
+        return 0
+    body = owner_dm_text(kind, ref_id, display, username, user_id,
+                         text, ts)
+    buttons = [[Button.inline(f"↩️ Reply {ref_id}", reply_data)]]
+    records, sent = [], 0
+    for admin_id in sorted(all_admins(), key=str):
+        try:
+            message = await _client.send_message(
+                admin_id, body, buttons=buttons)
+        except Exception as e:
+            print(f"Owner DM notify error ({kind} {ref_id}): {e!r}",
+                  file=sys.stderr)
+            record_failure(f"{kind}_notify")
+            continue
+        sent += 1
+        records.append((admin_id, getattr(message, "id", None),
+                        kind, ref_id, user_id))
+    _record_owner_dms(records)
+    return sent
 
 def create_support_ticket(user_id, display, username, text):
     with _lock:
@@ -7238,22 +7359,10 @@ async def open_support_ticket(event, text):
             return None
     display, uname = _display_name(event)
     ticket = create_support_ticket(event.sender_id, display, uname, text)
-    handle = f" (@{uname})" if uname else ""
-    for admin_id in all_admins():
-        if _client is None:
-            break
-        try:
-            await _client.send_message(
-                admin_id,
-                f"💬 **Support {ticket['id']}**\n"
-                f"👤 {md_escape(display)}{handle} (`{event.sender_id}`)\n"
-                f"🕘 {pkt_time(ticket['ts'])}\n\n{md_escape(text)}",
-                buttons=[[Button.inline(
-                    f"↩️ Reply {ticket['id']}",
-                    f"sup:reply:{ticket['seq']}".encode())]])
-        except Exception as e:
-            print(f"Support notify error: {e!r}", file=sys.stderr)
-            record_failure("support_notify")
+    await notify_owner_dm(
+        "support", ticket["id"], event.sender_id, display, uname,
+        ticket["text"], ticket["ts"],
+        f"sup:reply:{ticket['seq']}".encode())
     await event.reply(
         f"💬 **Ticket {ticket['id']} opened.**\n"
         "An admin will reply here — keep this chat open.",
@@ -7283,15 +7392,27 @@ def create_bot_request(user_id, display, username, idea, now=None):
     with _lock:
         if bot_request_recent(user_id, now):
             return None
-        entry = {"user_id": user_id, "name": display,
+        seq = STORE.get("bot_request_seq", 0) + 1
+        STORE["bot_request_seq"] = seq
+        entry = {"id": f"#B-{seq:04d}", "seq": seq,
+                 "user_id": user_id, "name": display,
                  "username": username, "idea": (idea or "")[:2000],
                  "time": time.strftime("%Y-%m-%d %H:%M UTC",
                                        time.gmtime(now)),
-                 "ts": now}
+                 "ts": now, "status": "open"}
         STORE.setdefault("bot_requests", []).append(entry)
         save_store(STORE)
     sync_log_async()
     return entry
+
+def find_bot_request(request_id):
+    rid = request_id if str(request_id).startswith("#") \
+        else f"#B-{request_id}"
+    for entry in reversed(STORE.get("bot_requests", [])):
+        if entry.get("id") == rid \
+                or str(entry.get("seq")) == str(request_id):
+            return entry
+    return None
 
 def bot_request_prompt_view(uid=None):
     return (f"**{tu(uid, 'request_bot')}**\n"
@@ -7313,26 +7434,86 @@ async def submit_bot_request(event, text):
         view, buttons = bot_request_limit_view(event.sender_id)
         await event.reply(view, buttons=buttons)
         return None
-    handle = f" (@{uname})" if uname else ""
-    for admin_id in all_admins():  # owner DM, best-effort
-        if _client is None:
-            break
-        try:
-            await _client.send_message(
-                admin_id,
-                f"💡 **New free bot request**\n"
-                f"👤 {md_escape(display)}{handle} "
-                f"(`{event.sender_id}`)\n"
-                f"🕘 {pkt_time(entry['ts'])}\n\n"
-                f"{md_escape(entry['idea'])}")
-        except Exception as e:
-            print(f"Bot request notify error: {e!r}",
-                  file=sys.stderr)
-            record_failure("bot_request_notify")
+    await notify_owner_dm(
+        "bot_request", entry["id"], event.sender_id, display, uname,
+        entry["idea"], entry["ts"],
+        f"req:reply:{entry['seq']}".encode())
     await event.reply(
         tu(event.sender_id, "request_bot_done"),
         buttons=[[back_button(event.sender_id)]])
     return entry
+
+# ------------------------------------------- Owner reply relay
+async def _relay_owner_reply(admin_id, kind, ref_id, text,
+                             media=None):
+    """Send the owner's answer to the original user and mark the
+    ticket/request answered in the permanent log. True if sent;
+    on delivery failure nothing is marked answered."""
+    if kind == "support":
+        record = find_ticket(ref_id)
+        header = f"💬 **Support reply ({ref_id})**"
+        buttons = [[Button.inline("💬 Reply / new ticket",
+                                  b"ui:support")]]
+        action = "ticket_reply"
+    else:
+        record = find_bot_request(ref_id)
+        header = f"💡 **Free bot request reply ({ref_id})**"
+        buttons = [[Button.inline("💡 Request a free bot",
+                                  b"ui:request_bot")]]
+        action = "bot_request_reply"
+    if not record or _client is None:
+        return False
+    body = header + (f"\n\n{text}" if text else "")
+    try:
+        if media is not None:
+            await _client.send_message(record["user_id"], body,
+                                       buttons=buttons, file=media)
+        else:
+            await _client.send_message(record["user_id"], body,
+                                       buttons=buttons)
+    except Exception as e:
+        print(f"Owner reply relay error ({kind} {ref_id}): {e!r}",
+              file=sys.stderr)
+        record_failure(f"{kind}_reply")
+        return False
+    with _lock:
+        record["status"] = "answered"
+        record["answered_by"] = admin_id
+        record["answered_ts"] = time.time()
+        _record_admin_action(admin_id, action, target=ref_id,
+                             detail={"user_id": record["user_id"]})
+        save_store(STORE)
+    sync_log_async()
+    return True
+
+async def relay_owner_dm_reply(event):
+    """Owner replied (Telegram reply) to a notification DM ->
+    relay to the original user. True when handled. Commands pass
+    through untouched, and only admins in a private chat relay,
+    so a user replying to anything can never trigger this."""
+    if not getattr(event, "is_private", True) \
+            or not is_admin(event.sender_id):
+        return False
+    entry = owner_dm_lookup(event.sender_id, _reply_to_msg_id(event))
+    if entry is None:
+        return False
+    message = getattr(event, "message", None)
+    text = (getattr(message, "text", "") or "").strip()
+    media = getattr(message, "media", None)
+    if text.startswith("/") or (not text and media is None):
+        return False
+    kind, ref_id = entry["kind"], entry["ref_id"]
+    if _support_reply_awaiting.get(event.sender_id) == ref_id:
+        _support_reply_awaiting.pop(event.sender_id, None)
+    if await _relay_owner_reply(event.sender_id, kind, ref_id,
+                                text, media=media):
+        await event.reply(f"✅ Reply sent for {ref_id}.")
+    else:
+        await event.reply(
+            f"⚠️ Couldn't deliver your reply for {ref_id} — "
+            "the user may have blocked the bot. "
+            "Reply to the notification again to retry.")
+    return True
 
 # ------------------------------------------------------------ Inline mode
 
@@ -7449,6 +7630,7 @@ _CB_PATTERNS = tuple(re.compile(p) for p in (
     rf"zip:e:{_CB_CHAT}:{_CB_MSG}:{_CB_PAGE}:{_CB_PAGE}",
     rf"zip:[sx]:{_CB_CHAT}:{_CB_MSG}",
     r"sup:reply:[0-9]{1,10}",
+    r"req:reply:[0-9]{1,10}",
     r"bc:aud:[a-z0-9_]{1,16}",
     rf"adm:(?:sp|users|recent):{_CB_PAGE}",
     rf"adm:up:{_CB_UID}:{_CB_PAGE}",
@@ -7901,18 +8083,22 @@ async def on_callback(event):
             await event.answer(tu(event.sender_id, "err_admin_only"),
                                alert=True)
             return
-        # support reply button
-        if data.startswith("sup:reply:"):
-            ticket = find_ticket(data.split(":", 2)[2])
-            if not ticket:
-                await event.answer("⚠️ Ticket not found.", alert=True)
+        # owner-DM Reply buttons (support ticket / free bot request)
+        if data.startswith(("sup:reply:", "req:reply:")):
+            is_ticket = data.startswith("sup:")
+            record = (find_ticket if is_ticket else find_bot_request)(
+                data.split(":", 2)[2])
+            if not record:
+                await event.answer(
+                    "⚠️ Ticket not found." if is_ticket
+                    else "⚠️ Bot request not found.", alert=True)
                 return
-            _support_reply_awaiting[event.sender_id] = ticket["id"]
+            _support_reply_awaiting[event.sender_id] = record["id"]
             await event.answer()
             await _send_private(
                 event,
-                f"↩️ Replying to **{ticket['id']}** "
-                f"({md_escape(ticket.get('name'))}). Send your reply "
+                f"↩️ Replying to **{record['id']}** "
+                f"({md_escape(record.get('name'))}). Send your reply "
                 "now; I'll relay it to the user. (/cancel to abort)")
             return
         # broadcast composer
@@ -8615,6 +8801,11 @@ async def on_message(event):
     if ALLOWED and event.sender_id not in ALLOWED:
         await event.reply("Sorry, this bot is private.")
         return
+    # Owner replying to a ticket/bot-request notification DM:
+    # relay to the original user (before file handling, so a
+    # media reply relays instead of becoming a download link).
+    if await relay_owner_dm_reply(event):
+        return
     # First contact: default to the user's Telegram language
     # before any screen/file reply renders (manual pick wins).
     await ensure_default_lang(event)
@@ -8732,7 +8923,8 @@ async def on_message(event):
             _support_awaiting.pop(event.sender_id, None)
             await open_support_ticket(event, text)
             return
-    # Admin replying to a support ticket.
+    # Admin replying via the DM Reply button (ticket or bot
+    # request; replying to the DM itself relays earlier above).
     if (text and event.sender_id in _support_reply_awaiting
             and is_admin(event.sender_id)):
         if text.lower() == "/cancel":
@@ -8740,28 +8932,25 @@ async def on_message(event):
             await event.reply("↩️ Reply cancelled.")
             return
         if not text.startswith("/"):
-            ticket_id = _support_reply_awaiting.pop(event.sender_id)
-            ticket = find_ticket(ticket_id)
-            if not ticket:
-                text_e, buttons_e = error_view("⚠️ Ticket not found.")
+            ref_id = _support_reply_awaiting.pop(event.sender_id)
+            kind = "bot_request" if str(ref_id).startswith("#B-") \
+                else "support"
+            record = (find_bot_request if kind == "bot_request"
+                      else find_ticket)(ref_id)
+            if not record:
+                text_e, buttons_e = error_view(
+                    "⚠️ Bot request not found."
+                    if kind == "bot_request"
+                    else "⚠️ Ticket not found.")
                 await event.reply(text_e, buttons=buttons_e)
                 return
-            if _client is not None:
-                await _client.send_message(
-                    ticket["user_id"],
-                    f"💬 **Support reply ({ticket['id']})**\n\n{text}",
-                    buttons=[[Button.inline("💬 Reply / new ticket",
-                                            b"ui:support")]])
-            with _lock:
-                ticket["status"] = "answered"
-                ticket["answered_by"] = event.sender_id
-                ticket["answered_ts"] = time.time()
-                _record_admin_action(event.sender_id, "ticket_reply",
-                                     target=ticket["id"],
-                                     detail={"user_id": ticket["user_id"]})
-                save_store(STORE)
-            sync_log_async()
-            await event.reply(f"✅ Reply sent for {ticket['id']}.")
+            if await _relay_owner_reply(event.sender_id, kind,
+                                        ref_id, text):
+                await event.reply(f"✅ Reply sent for {ref_id}.")
+            else:
+                await event.reply(
+                    f"⚠️ Couldn't deliver your reply for {ref_id} — "
+                    "the user may have blocked the bot.")
             return
     if (text and not text.startswith("/")
             and _search_awaiting.get(event.sender_id, 0) > time.time()

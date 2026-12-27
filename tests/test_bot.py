@@ -3771,3 +3771,122 @@ _h = _fake_handler("/d/" + "a" * 32 + "/" + "A" * 20000)
 _h.do_GET(); assert _h.status == 403  # oversized payload
 _reset()
 print("security findings + fuzz tests passed")
+
+# --- owner DM notify + reply relay (support + free bot requests) ---
+_reset()
+def _dm_ev(mid, text="", uid=42):
+    class E:
+        chat_id = 99; sender_id = uid; sender = None; is_private = True
+        def __init__(self):
+            self.message = types.SimpleNamespace(
+                id=mid, text=text, media=None, file=None)
+            self.replies = []; self.buttons = None
+        async def reply(self, t, buttons=None):
+            self.replies.append(t); self.buttons = buttons
+    return E()
+bot.ADMIN_IDS = {1}
+class _DmClient:
+    def __init__(self):
+        self.sent = []; self.next_id = 500; self.fail_users = set()
+    async def send_message(self, chat, text, buttons=None, file=None):
+        if chat in self.fail_users:
+            raise RuntimeError("blocked")
+        self.next_id += 1
+        self.sent.append((chat, text, buttons, self.next_id))
+        return types.SimpleNamespace(id=self.next_id)
+_dm = _DmClient(); bot._client = _dm
+# support ticket -> clean owner DM w/ instructions + Reply button,
+# permanent log kept, admin screens carry counts only (no clutter)
+asyncio.run(bot.on_message(
+    _dm_ev(1, text="/support secret-link-broken")))
+_dm_to_owner = [s for s in _dm.sent if s[0] == 1]
+assert len(_dm_to_owner) == 1
+_, _dm_text, _dm_btns, _dm_id = _dm_to_owner[0]
+assert "**Support #S-0001**" in _dm_text
+assert "secret-link-broken" in _dm_text and "`42`" in _dm_text
+assert "Reply to this message to answer the user directly" in _dm_text
+assert any(b[1] == b"sup:reply:1" for b in _dm_btns[0])
+assert bot.owner_dm_lookup(1, _dm_id)["kind"] == "support"
+assert bot.owner_dm_lookup(1, _dm_id)["ref_id"] == "#S-0001"
+assert bot.owner_dm_lookup(1, _dm_id)["user_id"] == 42
+assert bot.STORE["tickets"][-1]["text"] == "secret-link-broken"
+_payload = bot._log_payload_and_shards()[0]
+assert _payload["tickets"] == bot.STORE["tickets"]
+assert _payload["owner_dm_map"][f"1:{_dm_id}"]["ref_id"] == "#S-0001"
+assert "secret-link-broken" not in bot.admin_home()[0]
+assert "secret-link-broken" not in bot.admin_report()
+# map survives a JSON round-trip (data.json / permanent log restore)
+import json as _json
+bot.STORE["owner_dm_map"] = _json.loads(
+    _json.dumps(bot.STORE["owner_dm_map"]))
+assert bot.owner_dm_lookup(1, _dm_id)["user_id"] == 42
+# owner replies TO the DM -> relayed to the original user
+_owner_reply = _dm_ev(2, text="Fixed it, retry", uid=1)
+_owner_reply.message.reply_to_msg_id = _dm_id
+asyncio.run(bot.on_message(_owner_reply))
+assert any(u == 42 and "Support reply (#S-0001)" in t
+           and "Fixed it, retry" in t for u, t, _, _ in _dm.sent)
+assert "✅ Reply sent for #S-0001." in _owner_reply.replies[-1]
+assert bot.find_ticket("#S-0001")["status"] == "answered"
+# a non-admin replying to that message id never relays; owner
+# commands replying to the DM pass through unrelayed
+_sent_before = len(_dm.sent)
+_stranger = _dm_ev(3, text="relay me", uid=42)
+_stranger.message.reply_to_msg_id = _dm_id
+asyncio.run(bot.on_message(_stranger))
+_cmd_reply = _dm_ev(4, text="/status", uid=1)
+_cmd_reply.message.reply_to_msg_id = _dm_id
+asyncio.run(bot.on_message(_cmd_reply))
+assert len(_dm.sent) == _sent_before
+# free bot request -> same clean owner DM + map + permanent log
+bot._bot_request_awaiting[42] = bot.time.time() + 600
+asyncio.run(bot.on_message(
+    _dm_ev(5, text="a bot that renames files secretly")))
+_req_dm = [s for s in _dm.sent if s[0] == 1][-1]
+_, _req_text, _req_btns, _req_dm_id = _req_dm
+assert "**Free bot request #B-0001**" in _req_text
+assert "renames files secretly" in _req_text
+assert "Reply to this message to answer the user directly" in _req_text
+assert any(b[1] == b"req:reply:1" for b in _req_btns[0])
+assert bot.owner_dm_lookup(1, _req_dm_id) == {
+    **bot.owner_dm_lookup(1, _req_dm_id),
+    "kind": "bot_request", "ref_id": "#B-0001", "user_id": 42}
+assert bot.find_bot_request("#B-0001")["idea"] == \
+    "a bot that renames files secretly"
+_payload = bot._log_payload_and_shards()[0]
+assert _payload["bot_requests"] == bot.STORE["bot_requests"]
+assert _payload["bot_request_seq"] == 1
+assert "renames files secretly" not in bot.admin_home()[0]
+# owner reply to the request DM relays + marks answered
+_owner_reply = _dm_ev(6, text="On my list!", uid=1)
+_owner_reply.message.reply_to_msg_id = _req_dm_id
+asyncio.run(bot.on_message(_owner_reply))
+assert any(u == 42 and "Free bot request reply (#B-0001)" in t
+           and "On my list!" in t for u, t, _, _ in _dm.sent)
+assert bot.find_bot_request("#B-0001")["status"] == "answered"
+# Reply-button fallback for bot requests (next plain message relays)
+bot.STORE["bot_requests"][0]["ts"] -= 86400 + 1
+bot._bot_request_awaiting[42] = bot.time.time() + 600
+asyncio.run(bot.on_message(_dm_ev(7, text="second idea")))
+assert bot.find_bot_request("#B-0002")
+_cb = _CB2(b"req:reply:2", uid=1); asyncio.run(bot.on_callback(_cb))
+assert bot._support_reply_awaiting[1] == "#B-0002"
+asyncio.run(bot.on_message(
+    _dm_ev(8, text="button reply works", uid=1)))
+assert any(u == 42 and "#B-0002" in t and "button reply works" in t
+           for u, t, _, _ in _dm.sent)
+assert bot.find_bot_request("#B-0002")["status"] == "answered"
+# delivery failure: owner warned, ticket NOT marked answered
+bot.STORE["tickets"][0]["ts"] -= 1000
+asyncio.run(bot.on_message(
+    _dm_ev(9, text="/support broken again")))
+_fail_dm_id = [s for s in _dm.sent if s[0] == 1][-1][3]
+_dm.fail_users = {42}
+_owner_reply = _dm_ev(10, text="anyone there?", uid=1)
+_owner_reply.message.reply_to_msg_id = _fail_dm_id
+asyncio.run(bot.on_message(_owner_reply))
+assert "Couldn't deliver" in _owner_reply.replies[-1]
+assert bot.find_ticket("#S-0002")["status"] == "open"
+_dm.fail_users = set()
+_reset()
+print("owner DM notify + reply relay tests passed")
