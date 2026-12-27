@@ -78,6 +78,10 @@ Optional:
                          have no own expiry, seconds (21600)
     LINK_TTL_SECONDS     default link lifetime seconds (86400 = 24h;
                          0 disables default expiry)
+    MANAGER_URL + ORCHESTRATOR_SECRET
+                         optional: Manager orchestrator base URL +
+                         bearer secret; enables live worker list in
+                         owner-only Admin > 🖥 Servers
 """
 
 import asyncio
@@ -209,6 +213,8 @@ OWNER_IDS = _parse_id_env(
 ADMIN_IDS = _parse_id_env(
     ("ADMIN_USER_IDS", "ADMIN_IDS", "ADMIN_ID", "ADMIN_USER_ID")
 ) | OWNER_IDS
+MANAGER_URL = os.environ.get("MANAGER_URL", "").rstrip("/")
+ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "")
 
 # ------------------------------------------------- Anonn bot catalog
 # Single source of truth for cross-promo, fields aligned with the
@@ -7013,7 +7019,106 @@ def _page_nav(prefix, page, pages):
         nav.append(Button.inline("➡️ Next", f"{prefix}:{page+1}".encode()))
     return nav
 
-def admin_home():
+def _local_metrics():
+    """This host (Render) live CPU/RAM/GPU, cheap /proc reads."""
+    m = {"cpu_pct": None, "ram_used_mb": None,
+         "ram_total_mb": None, "gpu_pct": None}
+    try:
+        m["cpu_pct"] = round(min(100, os.getloadavg()[0]
+                                 / max(1, os.cpu_count() or 1) * 100), 1)
+    except Exception:
+        pass
+    try:
+        d = {}
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                k, v = line.split(":", 1)
+                d[k] = int(v.split()[0]) // 1024
+        m["ram_total_mb"] = d.get("MemTotal")
+        m["ram_used_mb"] = d["MemTotal"] - d.get("MemAvailable", 0)
+    except Exception:
+        rss = rss_bytes()
+        m["ram_used_mb"] = rss // (1024 * 1024) if rss else None
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2)
+        if out.returncode == 0 and out.stdout.strip():
+            m["gpu_pct"] = float(out.stdout.splitlines()[0])
+    except Exception:
+        pass
+    return m
+
+def _fmt_metric(v, suffix="%"):
+    return "—" if v is None else f"{v:g}{suffix}"
+
+def fetch_workers(timeout=3):
+    """Live workers from Manager GET /workers; [] if unset/down.
+    Never raises — Servers view must open even if Manager is dead."""
+    if not MANAGER_URL:
+        return []
+    try:
+        req = urllib.request.Request(MANAGER_URL + "/workers")
+        if ORCHESTRATOR_SECRET:
+            req.add_header("Authorization",
+                           f"Bearer {ORCHESTRATOR_SECRET}")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode() or "{}")
+        return data.get("workers") or []
+    except Exception:
+        return []
+
+def admin_servers(workers=None):
+    """Owner-only 🖥 Servers: live workers, CPU/RAM/GPU if the
+    host reports it, active downloads, overloaded. Simple."""
+    if workers is None:
+        workers = fetch_workers()
+    dl = _dl_gate.status()
+    lines = ["🖥 **Servers**", "Panel > Servers", "━━━━━━━━━━━━━━━",
+             f"⬇️ Downloads now: **{dl['active']}**"
+             + ("  ⚠️ **OVERLOADED** — slow speed" if dl["overloaded"]
+                else "  🟢 OK")]
+    m = _local_metrics()
+    ram = (f"{m['ram_used_mb']}/{m['ram_total_mb']} MB"
+           if m["ram_used_mb"] is not None and m["ram_total_mb"]
+           else _fmt_metric(m["ram_used_mb"], " MB"))
+    lines.append(f"\n**This bot (Render)** 🟢\n"
+                 f"   CPU {_fmt_metric(m['cpu_pct'])} · RAM {ram} · "
+                 f"GPU {_fmt_metric(m['gpu_pct'])}")
+    if not workers:
+        lines.append("\nWorkers: not connected yet "
+                     "(set MANAGER_URL when Manager is live).")
+    for w in workers:
+        if w.get("id") == "render-1":
+            continue  # shown above as this bot
+        if not w.get("enabled"):
+            icon, state = "⚪", "not deployed"
+        elif w.get("circuit_open"):
+            icon, state = "🔴", "benched (failover)"
+        elif w.get("healthy"):
+            icon, state = "🟢", "live"
+        elif w.get("healthy") is False:
+            icon, state = "🔴", "down"
+        else:
+            icon, state = "🟡", "unknown"
+        wram = (f"{w['ram_used_mb']}/{w.get('ram_total_mb') or w.get('ram_mb')} MB"
+                if w.get("ram_used_mb") is not None
+                else f"—/{w.get('ram_mb', '—')} MB")
+        lines.append(
+            f"\n**{md_escape(w.get('provider') or w.get('id'))}** "
+            f"{icon} {state}"
+            + (" ⚠️ OVERLOADED" if w.get("overloaded") else "")
+            + f"\n   CPU {_fmt_metric(w.get('cpu_pct'))} · RAM {wram} · "
+              f"GPU {_fmt_metric(w.get('gpu_pct'))}"
+            + f"\n   Jobs {w.get('active', 0)}/{w.get('max_concurrent', '—')}"
+              f" · ⬇️ {w.get('active_downloads') if w.get('active_downloads') is not None else '—'}")
+    buttons = [[Button.inline("🔄 Refresh", b"adm:servers")],
+               [Button.inline("🔙 Panel", b"adm:home")]]
+    return "\n".join(lines), buttons
+
+def admin_home(uid=None):
     st = dashboard_stats()
     src = " · ".join(f"{md_escape(k)} {v}" for k, v in st["sources"]) \
         or "none yet"
@@ -7062,6 +7167,8 @@ def admin_home():
          Button.inline("🔍 Search", b"adm:search")],
         [Button.inline("🔄 Refresh", b"adm:home")],
     ]
+    if uid in ADMIN_IDS:  # owner only, not promoted admins
+        buttons.insert(2, [Button.inline("🖥 Servers", b"adm:servers")])
     return text, with_back(buttons)
 
 def admin_users(page=0, per_page=8):
@@ -8197,7 +8304,7 @@ _CB_EXACT = frozenset({
     "ui:ai", "ui:support", "ui:request_bot", "ui:retry",
     "ui:home", "ui:cancel", "batch:finish", "batch:cancel",
     "my:cancelrevoke", "adm:broadcast", "adm:search", "adm:home",
-    "adm:users", "adm:recent", "bc:stop", "bc:cancel",
+    "adm:users", "adm:recent", "adm:servers", "bc:stop", "bc:cancel",
     "bc:preview", "bc:test", "bc:confirm", "bc:send",
     "bc:resume"})
 _CB_CHAT = r"-?[1-9][0-9]{0,19}"  # chat ids may be negative
@@ -8723,7 +8830,7 @@ async def on_callback(event):
                 _broadcast.pop(event.sender_id, None)
                 persist_pending()
                 await event.answer("Broadcast cancelled.")
-                text, buttons = admin_home()
+                text, buttons = admin_home(event.sender_id)
                 await _edit_or_send(event, text, buttons)
                 return
             state = _broadcast.get(event.sender_id)
@@ -8869,8 +8976,15 @@ async def on_callback(event):
             text, buttons, _ = search_logs(
                 _search_query.get(event.sender_id, ""),
                 int(data.split(":")[2]))
+        elif data == "adm:servers":
+            if event.sender_id not in ADMIN_IDS:  # owner only
+                await event.answer("⛔ Only the owner can do that.",
+                                   alert=True)
+                return
+            workers = await asyncio.to_thread(fetch_workers)
+            text, buttons = admin_servers(workers)
         elif data == "adm:home":
-            text, buttons = admin_home()
+            text, buttons = admin_home(event.sender_id)
         elif data == "adm:users" or data.startswith("adm:users:"):
             page = int(data.split(":")[2]) if data.count(":") > 1 else 0
             text, buttons = admin_users(page)
@@ -9674,7 +9788,7 @@ async def on_message(event):
             await event.reply(text_e, buttons=buttons_e)
             return
         await _rich_admin_summary(event)
-        text, buttons = admin_home()
+        text, buttons = admin_home(event.sender_id)
         await event.reply(text, buttons=buttons)
         return
     if cmd == "/top":
