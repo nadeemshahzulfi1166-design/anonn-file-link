@@ -56,7 +56,16 @@ Optional:
                          connection (100) before a clean close
     HTTP_STREAM_TIMEOUT  socket timeout while streaming (120)
     HTTP_TCP_NODELAY     disable Nagle on client sockets (default 1)
-    DL_MAX_CONCURRENT / DL_MAX_PER_IP  download semaphores (8 / 3)
+    DL_MAX_CONCURRENT    soft overload threshold (109): NO queue,
+                         every download starts at once; past it the
+                         user gets the overloaded/slow warning and
+                         chunk/prefetch shrink so 1000 fit in RAM
+    DL_MAX_PER_IP / DL_MAX_PER_USER  soft per-IP / per-owner
+                         thresholds (4/8): warning only, never wait
+    DL_PER_TOKEN_CONCURRENT  soft per-lane threshold (8); lanes are
+                         picked least-loaded first
+    DL_FIRST_BYTE_TIMEOUT  fail fast if Telegram sends no first
+                         chunk in this many seconds (25)
     TG_*                 Telethon connection tuning (retries, delay,
                          flood-sleep threshold, timeout, reconnect)
     SHUTDOWN_TIMEOUT     graceful SIGTERM/SIGINT drain budget (25s)
@@ -67,6 +76,8 @@ Optional:
     RECONNECT_MAX_DELAY  reconnect backoff cap seconds (300)
     PENDING_STATE_TTL    resume window for pending states that
                          have no own expiry, seconds (21600)
+    LINK_TTL_SECONDS     default link lifetime seconds (86400 = 24h;
+                         0 disables default expiry)
 """
 
 import asyncio
@@ -352,9 +363,49 @@ HTTP_KEEPALIVE_TIMEOUT = _env_int("HTTP_KEEPALIVE_TIMEOUT", 30, 1, 300)
 HTTP_KEEPALIVE_MAX = _env_int("HTTP_KEEPALIVE_MAX", 100, 1, 10000)
 HTTP_STREAM_TIMEOUT = _env_int("HTTP_STREAM_TIMEOUT", 120, 10, 3600)
 HTTP_TCP_NODELAY = _env_bool("HTTP_TCP_NODELAY", True)
-HTTP_REQUEST_QUEUE = _env_int("HTTP_REQUEST_QUEUE", 64, 5, 1024)
-DL_MAX_CONCURRENT = _env_int("DL_MAX_CONCURRENT", 8, 1, 64)
-DL_MAX_PER_IP = _env_int("DL_MAX_PER_IP", 3, 1, 32)
+HTTP_REQUEST_QUEUE = _env_int("HTTP_REQUEST_QUEUE", 1024, 5, 8192)
+# Scale target: 1000 users, ALL downloads start at once (user rule:
+# no queue). DL_* values are soft overload thresholds: past them a
+# download still starts immediately, carries OVERLOAD_WARNING, and
+# chunk/prefetch shrink hard so 1000 slow clients share bandwidth
+# (slower each) instead of OOM-killing a 512 MB host.
+DL_MAX_CONCURRENT = _env_int("DL_MAX_CONCURRENT", 109, 1, 100000)
+DL_MAX_PER_IP = _env_int("DL_MAX_PER_IP", 4, 1, 100000)
+DL_MAX_PER_USER = _env_int("DL_MAX_PER_USER", 8, 1, 100000)
+DL_PER_TOKEN_CONCURRENT = _env_int("DL_PER_TOKEN_CONCURRENT", 8, 1, 100000)
+DL_FIRST_BYTE_TIMEOUT = _env_int("DL_FIRST_BYTE_TIMEOUT", 25, 5, 300)
+OVERLOAD_WARNING = ("⚠️ Servers overloaded — download started, "
+                    "but speed will be slow.")
+# Header-safe ASCII twin (HTTP headers cannot carry the emoji).
+OVERLOAD_WARNING_HEADER = ("Servers overloaded - download started, "
+                           "but speed will be slow.")
+
+def stream_profile(active=None):
+    """(chunk_bytes, prefetch_chunks) for the current load.
+    Outstanding speed when quiet, survival when slammed: <=8
+    active = 1 MiB x5 buffered (~5 MiB/dl); 109 = 256 KiB x2;
+    1000 = 32 KiB serial (~64 KiB/dl, ~64 MiB total) so all-start
+    cannot OOM a 512 MB host. Env chunk/prefetch are ceilings."""
+    if active is None:
+        active = _dl_gate.active if "_dl_gate" in globals() else 0
+    if active <= 8:
+        chunk, prefetch = STREAM_CHUNK_BYTES, STREAM_PREFETCH_CHUNKS
+    elif active <= 32:
+        chunk = min(STREAM_CHUNK_BYTES, 512 * 1024)
+        prefetch = min(STREAM_PREFETCH_CHUNKS, 2)
+    elif active <= 109:
+        chunk = min(STREAM_CHUNK_BYTES, 256 * 1024)
+        prefetch = min(STREAM_PREFETCH_CHUNKS, 1)
+    elif active <= 256:
+        chunk = min(STREAM_CHUNK_BYTES, 128 * 1024)
+        prefetch = min(STREAM_PREFETCH_CHUNKS, 1)
+    elif active <= 512:
+        chunk = min(STREAM_CHUNK_BYTES, 64 * 1024)
+        prefetch = min(STREAM_PREFETCH_CHUNKS, 1)
+    else:
+        chunk = min(STREAM_CHUNK_BYTES, 32 * 1024)
+        prefetch = 0  # serial: one small buffer per download
+    return chunk, prefetch
 # Telethon connection tuning; defaults match Telethon's own, so
 # setting nothing preserves the previous behavior exactly.
 TG_CONNECTION_RETRIES = _env_int("TG_CONNECTION_RETRIES", 5, 0, 100)
@@ -372,6 +423,7 @@ RSS_WARN_BYTES = _env_int("RSS_WARN_MB", 450, 0, 102400) * 1024 * 1024
 RSS_MAX_BYTES = _env_int("RSS_MAX_MB", 0, 0, 102400) * 1024 * 1024
 RECONNECT_MAX_DELAY = _env_int("RECONNECT_MAX_DELAY", 300, 5, 3600)
 PENDING_STATE_TTL = _env_int("PENDING_STATE_TTL", 21600, 60, 604800)
+LINK_TTL_SECONDS = _env_int("LINK_TTL_SECONDS", 86400, 0, 31536000)
 
 def _tg_client_kwargs():
     """Connection-tuning kwargs shared by the main client and every
@@ -566,9 +618,100 @@ _lock = threading.RLock()
 _client = None
 _connected = False
 _log_loaded = threading.Event()
-_dl_global = threading.BoundedSemaphore(DL_MAX_CONCURRENT)
-_dl_per_ip = {}
+_dl_per_ip = {}          # ip -> active count (compat/metrics)
 _dl_ip_lock = threading.Lock()
+
+class DownloadGate:
+    """No-queue admission (user rule): EVERY download starts at
+    once. max_active / per-IP / per-user are soft overload
+    thresholds only — crossing one flags the download overloaded
+    (warning to the user, smaller buffers via stream_profile),
+    it never waits and is never rejected for load. Thread-safe,
+    O(1) admit/release so admission itself is never the bottleneck."""
+    def __init__(self, max_active, max_per_ip, max_per_user,
+                 max_queue=None):  # max_queue: ignored, legacy env
+        self.max_active = max_active
+        self.max_per_ip = max_per_ip
+        self.max_per_user = max_per_user
+        self._lock = threading.Lock()
+        self._active = 0
+        self._overloaded_active = 0
+        self._overloaded_started = 0
+        self._per_ip = {}
+        self._per_user = {}
+    @property
+    def active(self):
+        with self._lock:
+            return self._active
+    @property
+    def queued(self):
+        return 0  # compat: there is no queue
+    @property
+    def overloaded(self):
+        with self._lock:
+            return self._active >= self.max_active
+    def admit(self, ip, user=None):
+        """Start now; returns True if this download is overloaded
+        (past a soft threshold) so the caller can warn the user.
+        Caller must release(ip, user, overloaded)."""
+        with self._lock:
+            overloaded = (
+                self._active >= self.max_active
+                or self._per_ip.get(ip, 0) >= self.max_per_ip
+                or (user is not None
+                    and self._per_user.get(user, 0) >= self.max_per_user))
+            self._active += 1
+            self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
+            if user is not None:
+                self._per_user[user] = self._per_user.get(user, 0) + 1
+            if overloaded:
+                self._overloaded_active += 1
+                self._overloaded_started += 1
+            with _dl_ip_lock:
+                _dl_per_ip[ip] = self._per_ip[ip]
+            return overloaded
+    def acquire(self, ip, user=None, timeout=None):
+        """Compat wrapper: always True, immediately (no queue)."""
+        self.admit(ip, user)
+        return True
+    def release(self, ip, user=None, overloaded=False):
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            if overloaded:
+                self._overloaded_active = max(
+                    0, self._overloaded_active - 1)
+            for table, key in ((self._per_ip, ip),
+                               (self._per_user, user)):
+                if key is not None and table.get(key):
+                    table[key] -= 1
+                    if table[key] <= 0:
+                        table.pop(key, None)
+            with _dl_ip_lock:
+                if self._per_ip.get(ip):
+                    _dl_per_ip[ip] = self._per_ip[ip]
+                else:
+                    _dl_per_ip.pop(ip, None)
+    def status(self):
+        with self._lock:
+            overloaded = self._active >= self.max_active
+            return {"active": self._active,
+                    "queued": 0,
+                    "max_concurrent": self.max_active,
+                    "per_ip_cap": self.max_per_ip,
+                    "per_user_cap": self.max_per_user,
+                    "overloaded": overloaded,
+                    "overloaded_active": self._overloaded_active,
+                    "overloaded_started": self._overloaded_started,
+                    "warning": OVERLOAD_WARNING if overloaded else None}
+
+_dl_gate = DownloadGate(DL_MAX_CONCURRENT, DL_MAX_PER_IP,
+                        DL_MAX_PER_USER)
+
+def overload_warning_text():
+    """Exact user warning when the pool is past its soft cap,
+    else '' — for link replies / watch page. Downloads still
+    start either way; this only sets speed expectations."""
+    return OVERLOAD_WARNING if _dl_gate.overloaded else ""
 
 # ------------------------------------------------------- Reliability core
 # One bad update / HTTP request / background task must never kill the
@@ -718,6 +861,9 @@ def health_status(now=None):
               "heartbeat_age": heartbeat_age,
               "uptime": round(now - START_TIME, 1)
               if "START_TIME" in globals() else None,
+              "downloads": _dl_gate.status(),
+              "tokens": pool_status() if "pool_status" in globals()
+              else {"configured": len(EXTRA_BOT_TOKENS)},
               **resource_status()}
     return not reasons, detail
 
@@ -1199,6 +1345,7 @@ async def _watchdog():
                               "/health now 503 until reconnect",
                               file=sys.stderr, flush=True)
             prune_pending()
+            await expire_link_messages()
             _resource_check_log()
             if _store_dirty:
                 impl = globals().get("_save_store_impl")
@@ -1436,15 +1583,15 @@ UNZIP_BOT_USERNAME = bot_by_id("unzip")["username"]
 BOT_DISPLAY_NAME = "Anonn File Link ⚡ File to Direct Link & Stream"
 BOTFATHER_DESCRIPTION = (
     "Send any file up to 2 GB → instant direct download + stream link. "
-    "No force-subscribe wall, no re-upload, no expiry by default. "
+    "No force-subscribe wall, no re-upload, links expire in 24 hours. "
     "Watch videos on a watch page (VLC/MX), batch files into a playlist "
-    "+ .m3u, add a password or expiry, see download counts, revoke "
+    "+ .m3u, add a password, see download counts, revoke "
     "anytime. Channels: auto Download/Watch buttons on file posts. "
     "ZIP? Preview inside and link single files without extracting. "
     "Just send a file — no commands to learn.")
 BOTFATHER_ABOUT = (
     "File → direct download + stream link (≤2 GB). No force-sub, "
-    "no expiry. Watch page, playlist/.m3u, revoke & counts.")
+    "24-hour links. Watch page, playlist/.m3u, revoke & counts.")
 BOT_COMMANDS = (
     ("start", "Send a file, get a direct download + stream link"),
     ("help", "Tasks by button: batch, password, channels, support"),
@@ -1491,6 +1638,7 @@ _STORE_SHAPE = (("files", {}), ("chats", {}), ("users", {}),
                 ("tickets", []), ("broadcasts", []), ("ai_log", []),
                 ("admin_log", []), ("boots", []), ("pending", {}),
                 ("bot_requests", []), ("owner_dm_map", {}),
+                ("link_expiry_edits", []),
                 ("set_tombstones", {}))
 
 def load_store():
@@ -2202,6 +2350,14 @@ def load_log_from_github():
             STORE["owner_dm_map"] = _dm_map
             STORE["channels"] = merge_channels(STORE.get("channels", {}),
                                                saved.get("channels", {}))
+            _edits = {}
+            for _src in (saved.get("link_expiry_edits"),
+                         STORE.get("link_expiry_edits")):
+                for _r in (_src or []):
+                    if isinstance(_r, dict):
+                        _edits[(_r.get("chat_id"),
+                                _r.get("message_id"))] = _r
+            STORE["link_expiry_edits"] = list(_edits.values())[-5000:]
             ai_usage = dict(saved.get("ai_usage", {}))
             for uid, rec in STORE.get("ai_usage", {}).items():
                 old = ai_usage.get(uid, {})
@@ -2314,6 +2470,8 @@ def _log_payload_and_shards():
                    "bot_requests": STORE.get("bot_requests", []),
                    "bot_request_seq": STORE.get("bot_request_seq", 0),
                    "owner_dm_map": STORE.get("owner_dm_map", {}),
+                   "link_expiry_edits":
+                       STORE.get("link_expiry_edits", []),
                    "boots": STORE.get("boots", []),
                    "pending": pending_snapshot()
                    if _pending_restored
@@ -2322,6 +2480,8 @@ def _log_payload_and_shards():
         # 2-level copies stop nested dict mutation (users/counts)
         # racing the serialization below. Archive entries are
         # append-only records, shared by reference.
+        if not payload.get("link_expiry_edits"):
+            payload.pop("link_expiry_edits", None)
         payload = {k: (list(v) if k in LOG_ARCHIVE_KEYS
                        and isinstance(v, list) else _copy2(v))
                    for k, v in payload.items()}
@@ -2592,7 +2752,7 @@ footer{{margin-top:26px;color:#aab3d6;text-align:center}}footer a{{color:#22d3ee
 {body}
 </ul>
 <footer>⚡ Made with <a href="{bot_link('src_playlist')}">@{BOT_USERNAME}</a>
-— send a file, get a direct download + stream link (no expiry)</footer></main></body></html>"""
+— send a file, get a direct download + stream link (24-hour links)</footer></main></body></html>"""
 
 def playlist_m3u(items):
     """#EXTM3U for VLC/MX/etc. Revoked/expired/password items are
@@ -2638,6 +2798,158 @@ def is_expired(meta, now=None):
         return bool(exp)  # malformed expiry: fail closed, never crash
     return bool(exp) and (now or time.time()) > exp
 
+def with_default_expiry(meta, now=None):
+    """Stamp the default 24h expiry on a fresh link meta (existing
+    exp, e.g. a user-chosen variant, is never overwritten)."""
+    if meta.get("exp") or not LINK_TTL_SECONDS:
+        return meta
+    return {**meta, "exp": int(now or time.time()) + LINK_TTL_SECONDS}
+
+# Chat messages carrying a link, edited to "link expired" once the
+# link dies. Persisted in STORE (rides data.json + permanent log),
+# so a restart/redeploy inside the 24h window still edits on time;
+# watchdog sweeps due entries. Logs themselves are never deleted.
+EXPIRED_LINK_TEXT = ("⏳ **Link expired**\n"
+                     "Send the file again for a fresh 24-hour link.")
+
+def schedule_link_expiry_edit(chat_id, message_id, exp, kind="chat"):
+    if not exp or chat_id is None or not message_id:
+        return False
+    entry = {"chat_id": chat_id, "message_id": int(message_id),
+             "exp": int(exp), "kind": kind}
+    with _lock:
+        rows = [r for r in STORE.get("link_expiry_edits", [])
+                if isinstance(r, dict)
+                and not (r.get("chat_id") == chat_id
+                         and r.get("message_id") == int(message_id))]
+        rows.append(entry)
+        STORE["link_expiry_edits"] = rows[-5000:]
+        save_store(STORE)
+    sync_log_async()
+    return True
+
+def schedule_meta_expiry_edit(chat_id, sent, meta, kind="chat"):
+    """Register a just-sent bot message for the expiry edit."""
+    mid = getattr(sent, "id", None)
+    if mid is None and isinstance(sent, dict):
+        mid = sent.get("id")
+    return schedule_link_expiry_edit(chat_id, mid,
+                                     (meta or {}).get("exp"), kind)
+
+async def expire_link_messages(now=None):
+    """Edit every due link message to 'link expired' (channel posts
+    only lose their buttons — post text is the channel's own).
+    Entries drop after a successful edit or a permanent failure
+    (message gone / not editable); transient errors retry next tick."""
+    now = time.time() if now is None else now
+    with _lock:
+        rows = [r for r in STORE.get("link_expiry_edits", [])
+                if isinstance(r, dict)]
+    due = [r for r in rows if isinstance(r.get("exp"), (int, float))
+           and r["exp"] <= now]
+    if not due or _client is None:
+        return 0
+    done = []
+    for r in due[:50]:  # bounded per tick; watchdog runs every 15s
+        try:
+            if r.get("kind") == "channel":
+                await _client.edit_message(r["chat_id"],
+                                           r["message_id"],
+                                           buttons=None)
+            else:
+                await _client.edit_message(r["chat_id"],
+                                           r["message_id"],
+                                           EXPIRED_LINK_TEXT,
+                                           buttons=None)
+            done.append(r)
+        except FloodWaitError:
+            break  # retry next tick, don't burn the queue
+        except Exception as e:
+            name = type(e).__name__
+            if any(k in name for k in ("MessageIdInvalid",
+                    "MessageNotModified", "MessageAuthorRequired",
+                    "ChatWriteForbidden", "ChannelPrivate",
+                    "PeerIdInvalid", "MessageDeleteForbidden")):
+                done.append(r)  # permanent: message gone/not ours
+            else:
+                print(f"Expiry edit retry later: {e!r}",
+                      file=sys.stderr, flush=True)
+    if done:
+        with _lock:
+            STORE["link_expiry_edits"] = [
+                r for r in STORE.get("link_expiry_edits", [])
+                if r not in done]
+            save_store(STORE)
+        sync_log_async()
+    return len(done)
+
+# ------------------------------------------------- Media metadata
+# message.file is None/empty for photos (no document) and nameless
+# for stickers/voice/video-notes, which produced size-0 links named
+# file_<id> that stream nothing. Read the real media instead.
+_MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png",
+             "image/webp": ".webp", "image/gif": ".gif",
+             "video/mp4": ".mp4", "video/webm": ".webm",
+             "audio/mpeg": ".mp3", "audio/ogg": ".ogg",
+             "audio/mp4": ".m4a", "application/x-tgsticker": ".tgs"}
+
+def _photo_size(photo):
+    sizes = getattr(photo, "sizes", None) or []
+    best = 0
+    for sz in sizes:
+        cand = getattr(sz, "size", None)
+        if isinstance(cand, int):
+            best = max(best, cand)
+        for cand in (getattr(sz, "sizes", None) or []):
+            if isinstance(cand, int):
+                best = max(best, cand)
+    return best
+
+def extract_file_meta(message, chat_id=None):
+    """{chat_id,message_id,name,size,mime} for any media message,
+    or None when the media carries no downloadable file (poll,
+    geo, contact, webpage preview...)."""
+    media = getattr(message, "media", None)
+    if media is None:
+        return None
+    mid = getattr(message, "id", None)
+    file = getattr(message, "file", None)
+    doc = getattr(message, "document", None) or \
+        getattr(media, "document", None)
+    photo = getattr(message, "photo", None) or \
+        getattr(media, "photo", None)
+    name = getattr(file, "name", None)
+    size = getattr(file, "size", None)
+    mime = getattr(file, "mime_type", None)
+    if doc is not None:
+        size = size or getattr(doc, "size", None)
+        mime = mime or getattr(doc, "mime_type", None)
+        if not name:
+            for attr in (getattr(doc, "attributes", None) or []):
+                name = getattr(attr, "file_name", None) or name
+                if getattr(attr, "voice", None):
+                    name = name or f"voice_{mid}.ogg"
+                    mime = mime or "audio/ogg"
+                if getattr(attr, "round_message", None):
+                    name = name or f"video_note_{mid}.mp4"
+                    mime = mime or "video/mp4"
+        if not name:  # sticker / animation / unnamed document
+            kind = ("sticker" if mime in ("image/webp",
+                    "application/x-tgsticker", "video/webm")
+                    else "file")
+            name = f"{kind}_{mid}{_MIME_EXT.get(mime or '', '')}"
+    elif photo is not None:
+        size = size or _photo_size(photo)
+        mime = mime or "image/jpeg"
+        name = name or f"photo_{mid}.jpg"
+    elif not size:
+        return None
+    if not size:
+        return None  # never mint a size-0 dead link
+    return {"chat_id": chat_id, "message_id": mid,
+            "name": name or f"file_{mid}", "size": int(size),
+            "mime": mime}
+
 def password_page(name, error=""):
     safe = html.escape(name or "file")
     err = f'<p style="color:#f87171">{html.escape(error)}</p>' if error else ""
@@ -2655,10 +2967,21 @@ h1{{font-size:1.15rem;word-break:break-all}}</style></head>
 placeholder="Password" required> <button type="submit">Unlock</button></form>
 </main></body></html>"""
 
+_NON_ZIP_EXTS = (".xz", ".gz", ".tgz", ".bz2", ".zst", ".rar",
+                 ".7z", ".tar", ".iso", ".apk", ".img", ".001")
+
 def is_zip(name, mime=None):
-    """True ZIP only (not rar/7z/apk): inner preview reads the ZIP
-    central directory, so other containers don't qualify."""
-    return (name or "").lower().endswith(".zip") or (mime or "") in (
+    """True ZIP only (not rar/7z/apk/xz): inner preview reads the
+    ZIP central directory, so other containers don't qualify.
+    Extension wins over mime: Telegram labelled a .img.xz as
+    application/zip and it wrongly got Preview/Extract-ZIP UI."""
+    low = (name or "").lower()
+    if low.endswith(".zip"):
+        return True
+    if low.endswith(_NON_ZIP_EXTS) or re.search(
+            r"\.part\d+\.rar$", low):
+        return False
+    return (mime or "").lower() in (
         "application/zip", "application/x-zip-compressed")
 
 def is_archive(name, mime=None):
@@ -2892,7 +3215,7 @@ def share_bot_url(source="src_share_result"):
             + "&text=" + urllib.parse.quote(
                 "⚡ Anonn File Link: send any Telegram file (≤2 GB), get "
                 "a direct download + stream link. No force-subscribe, "
-                "no expiry — watch page, playlist/.m3u, revoke & counts."))
+                "24-hour links — watch page, playlist/.m3u, revoke & counts."))
 
 _result_metas = OrderedDict()  # (chat,msg) -> meta, LRU cap 500
 
@@ -2979,6 +3302,9 @@ def watch_page(meta, sig, payload):
                        else "video/mp4", quote=True)
     stream, download, vlc, mx = (
         html.escape(u, quote=True) for u in (stream, download, vlc, mx))
+    _warn = overload_warning_text()
+    overload_banner = (f'<p style="color:#fbbf24;font-weight:700">'
+                       f'{html.escape(_warn)}</p>' if _warn else "")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{name} — Anonn File Link</title>
@@ -2991,7 +3317,7 @@ a.btn{{background:linear-gradient(90deg,#22d3ee,#a78bfa);color:#0b1020;font-weig
 a.alt{{background:#1a2340;color:#e8ecff}}
 footer{{margin-top:26px;color:#aab3d6}}footer a{{color:#22d3ee;text-decoration:none;font-weight:700}}
 h1{{font-size:1.15rem;word-break:break-all}}</style></head>
-<body><h1>🎬 {name}</h1>
+<body><h1>🎬 {name}</h1>{overload_banner}
 <video controls playsinline preload="metadata" src="{stream}">
 <source src="{stream}" type="{mime}"></video>
 <div><a class="btn" href="{download}">⬇️ Download</a>
@@ -2999,7 +3325,7 @@ h1{{font-size:1.15rem;word-break:break-all}}</style></head>
 <a class="btn alt" href="{mx}">Open in MX Player</a></div>
 <p style="color:#aab3d6">Won't play here (MKV/HEVC)? Use VLC or MX Player.</p>
 <footer>⚡ Made with <a href="{bot_link('src_watch')}">@{BOT_USERNAME}</a>
-— send a file, get a download + stream link (no expiry, no force-subscribe)</footer></body></html>"""
+— send a file, get a download + stream link (24-hour links, no force-subscribe)</footer></body></html>"""
 
 def decode_link(payload):
     pad = "=" * (-len(payload) % 4)
@@ -3035,8 +3361,8 @@ def landing_page(base=None):
          "stream link — no re-upload, it streams straight from "
          "Telegram."),
         ("Do the links expire?",
-         "No. Links do not expire by default. You can optionally "
-         "add a password or an expiry, and revoke a link anytime."),
+         "Links expire after 24 hours. Send the file again for a "
+         "fresh link; you can also add a password or revoke anytime."),
         ("Is there a force-subscribe wall?",
          "No. There is no force-subscribe and no channel you must "
          "join before using the bot."),
@@ -3055,7 +3381,7 @@ def landing_page(base=None):
                     "https://t.me/anonn_file_link_bot",
              "description": "Send any Telegram file (up to 2 GB) and "
                             "get a direct download + stream link "
-                            "instantly. No force-subscribe, no expiry.",
+                            "instantly. No force-subscribe, 24-hour links.",
              "offers": {"@type": "Offer", "price": "0",
                         "priceCurrency": "USD"}},
             {"@type": "FAQPage",
@@ -3072,17 +3398,17 @@ def landing_page(base=None):
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Anonn File Link ⚡ Telegram File to Direct Link &amp; Stream Bot — No Expiry</title>
-<meta name="description" content="Send any Telegram file (≤2 GB), get a direct download + stream link instantly. No force-subscribe, no expiry. Watch page, playlist/.m3u, password, revoke.">
+<meta name="description" content="Send any Telegram file (≤2 GB), get a direct download + stream link instantly. No force-subscribe, 24-hour links. Watch page, playlist/.m3u, password, revoke.">
 <meta name="keywords" content="telegram file to link, file to link bot, filetolink, direct download link generator, telegram direct link, stream telegram video, watch telegram video online, telegram playlist m3u, password protected file link, revoke download link, channel download buttons">
 <meta name="robots" content="index,follow">
 <meta name="theme-color" content="#0b1020">
 {canonical}<meta property="og:type" content="website">
 <meta property="og:site_name" content="Anonn File Link">
 <meta property="og:title" content="Anonn File Link ⚡ File to Direct Link &amp; Stream">
-<meta property="og:description" content="Send a file (≤2 GB) → direct download + stream link. No force-subscribe, no expiry. Watch page, playlist/.m3u, password, revoke &amp; counts.">
+<meta property="og:description" content="Send a file (≤2 GB) → direct download + stream link. No force-subscribe, 24-hour links. Watch page, playlist/.m3u, password, revoke &amp; counts.">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Anonn File Link ⚡ File to Direct Link &amp; Stream">
-<meta name="twitter:description" content="Send a Telegram file (≤2 GB) → direct download + stream link. No force-subscribe, no expiry.">
+<meta name="twitter:description" content="Send a Telegram file (≤2 GB) → direct download + stream link. No force-subscribe, 24-hour links.">
 <script type="application/ld+json">{ld_json}</script>
 <style>body{{font-family:system-ui;background:#0b1020;color:#e8ecff;margin:0;text-align:center;padding:24px}}main{{max-width:640px;margin:auto}}a.cta{{background:linear-gradient(90deg,#22d3ee,#a78bfa);color:#0b1020;font-weight:700;padding:14px 28px;border-radius:999px;text-decoration:none;display:inline-block;margin-top:18px}}h1{{font-size:2.2rem;margin:.2em 0}}h2{{font-size:1.25rem;margin:1.6em 0 .4em;text-align:left}}p,li,details{{color:#aab3d6;line-height:1.6}}ul,ol{{text-align:left;max-width:520px;margin:14px auto 0}}details{{text-align:left;max-width:560px;margin:8px auto}}summary{{cursor:pointer;color:#e8ecff;font-weight:600}}footer{{margin-top:32px;color:#aab3d6}}footer a{{color:#22d3ee}}</style>
 </head><body><main>
@@ -3092,7 +3418,7 @@ def landing_page(base=None):
 <a class="cta" href="https://t.me/anonn_file_link_bot?start=src_landing" rel="noopener">Open @anonn_file_link_bot — just send a file</a></header>
 <section aria-label="Features"><h2>Features</h2>
 <ul>
-<li>🚫 No force-subscribe wall · ⚡ links don’t expire by default</li>
+<li>🚫 No force-subscribe wall · ⏳ links expire in 24 hours</li>
 <li>🎬 Watch page for video (VLC/MX) · 🎵 batch playlist + .m3u</li>
 <li>🔐 Optional password/expiry · 📊 download counts · 🚫 revoke anytime</li>
 <li>📣 Channels: auto Download/Watch buttons · 📂 preview inside a ZIP</li>
@@ -3434,6 +3760,7 @@ _pool_clients = []       # connected extra Telethon clients
 _pool_lock = threading.Lock()
 _pool_idx = 0
 _pool_health = {}        # id(client) -> {"fails", "down_until", "ok"}
+_pool_load = {}          # id(client) -> active downloads on lane
 POOL_FAIL_COOLDOWN = 300  # max bench time after repeated failures
 
 def pool_all():
@@ -3447,15 +3774,62 @@ def _pool_healthy(client, now=None):
     return (health.get("down_until") or 0) <= (now or time.time())
 
 def pool_pick():
-    """Next healthy lane, round-robin. Main-only when pool is off."""
+    """Least-loaded healthy lane (round-robin tie-break), so work
+    spreads evenly and no token takes every download while others
+    idle. No cap gate: past DL_PER_TOKEN_CONCURRENT a lane is
+    overloaded, not closed. Main-only when pool is off."""
     global _pool_idx
     clients = [c for c in pool_all() if _pool_healthy(c)]
     if not clients:
         return _client
     with _pool_lock:
-        client = clients[_pool_idx % len(clients)]
+        least = min(_pool_load.get(id(c), 0) for c in clients)
+        tied = [c for c in clients
+                if _pool_load.get(id(c), 0) == least]
+        client = tied[_pool_idx % len(tied)]
         _pool_idx += 1
     return client
+
+def _lane_acquire(client):
+    with _pool_lock:
+        _pool_load[id(client)] = _pool_load.get(id(client), 0) + 1
+
+def _lane_release(client):
+    with _pool_lock:
+        load = _pool_load.get(id(client), 0) - 1
+        if load > 0:
+            _pool_load[id(client)] = load
+        else:
+            _pool_load.pop(id(client), None)
+
+class _LaneTracked:
+    """Async iterator wrapper releasing the lane slot exactly
+    once on exhaustion, error, or aclose() — including aclose()
+    before iteration starts (an async generator's finally would
+    not run then, leaking the slot)."""
+    def __init__(self, ait, lane):
+        self._ait = ait
+        self._lane = lane
+        self._released = False
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        try:
+            return await self._ait.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+    async def aclose(self):
+        if not self._released:
+            self._released = True
+            _lane_release(self._lane)
+        try:
+            await self._ait.aclose()
+        except Exception:
+            pass
+
+def _lane_tracked(ait, lane):
+    return _LaneTracked(ait, lane)
 
 def pool_mark_ok(client):
     if client is None or client is _client:
@@ -3480,7 +3854,10 @@ def pool_status():
     return {"configured": len(EXTRA_BOT_TOKENS),
             "connected": len(_pool_clients),
             "healthy": sum(1 for c in clients if _pool_healthy(c)),
-            "total": len(clients)}
+            "total": len(clients),
+            "per_token_cap": DL_PER_TOKEN_CONCURRENT,
+            "lane_loads": [_pool_load.get(id(c), 0)
+                           for c in clients]}
 
 def _pool_session_key(token):
     return hashlib.sha256(token.encode()).hexdigest()[:12]
@@ -3739,7 +4116,7 @@ def _stream_chunk_size(length=None):
     (None = open-ended). Full-size for streams; scaled down to the
     smallest power of two covering small Range probes / ZIP
     metadata reads so a 64 KiB probe doesn't fetch 1 MiB."""
-    size = STREAM_CHUNK_BYTES
+    size = stream_profile()[0]
     if length and length > 0:
         want = 16 * 1024
         while want < length and want < size:
@@ -3784,9 +4161,19 @@ async def _open_first_chunk(meta, offset, length, candidate, message):
     ait = await open_download(meta, offset=offset, client=candidate,
                               length=length, message=message)
     try:
-        first = await ait.__anext__()
+        # Fail fast: headers are held until the first chunk, so an
+        # unbounded wait here is a silent hang for the client
+        # (observed: 0 bytes/no first byte in 30s, /health fine).
+        first = await asyncio.wait_for(
+            ait.__anext__(), timeout=DL_FIRST_BYTE_TIMEOUT)
     except StopAsyncIteration:
         first = b""
+    except BaseException:
+        try:
+            await ait.aclose()
+        except Exception:
+            pass
+        raise
     return ait, first
 
 async def open_download_pooled(meta, offset=0, length=None):
@@ -3796,7 +4183,8 @@ async def open_download_pooled(meta, offset=0, length=None):
     (stale file_reference) evicts it and retries once fresh on the
     same lane before any benching/fallback. Returns
     (iterator, first, lane)."""
-    message, from_cache = await resolve_message(meta)
+    message, from_cache = await asyncio.wait_for(
+        resolve_message(meta), timeout=DL_FIRST_BYTE_TIMEOUT)
     lane = pool_pick()
     lanes = [lane] if lane is None or lane is _client else [lane, _client]
     last_error = None
@@ -3805,10 +4193,11 @@ async def open_download_pooled(meta, offset=0, length=None):
             ait, first = await _open_first_chunk(
                 meta, offset, length, candidate, message)
             pool_mark_ok(candidate)
-            return ait, first, candidate
+            _lane_acquire(candidate)
+            return _lane_tracked(ait, candidate), first, candidate
         except FloodWaitError as e:
             last_error = e
-            if (getattr(e, "seconds", 0) or 0) <= 60 \
+            if (getattr(e, "seconds", 0) or 0) <= 10 \
                     and not _shutting_down:
                 # Short flood wait: sleep it out, retry same lane
                 # once instead of failing the download outright.
@@ -3819,7 +4208,9 @@ async def open_download_pooled(meta, offset=0, length=None):
                     ait, first = await _open_first_chunk(
                         meta, offset, length, candidate, message)
                     pool_mark_ok(candidate)
-                    return ait, first, candidate
+                    _lane_acquire(candidate)
+                    return (_lane_tracked(ait, candidate), first,
+                            candidate)
                 except Exception as retry_error:
                     last_error = retry_error
             pool_mark_fail(candidate)
@@ -3838,7 +4229,9 @@ async def open_download_pooled(meta, offset=0, length=None):
                     ait, first = await _open_first_chunk(
                         meta, offset, length, candidate, message)
                     pool_mark_ok(candidate)
-                    return ait, first, candidate
+                    _lane_acquire(candidate)
+                    return (_lane_tracked(ait, candidate), first,
+                            candidate)
                 except Exception as fresh_error:
                     last_error = fresh_error
             pool_mark_fail(candidate)
@@ -4513,7 +4906,7 @@ async def _prefetch_producer(ait, first, length, queue):
             pass
 
 async def _start_prefetch(ait, first, length):
-    queue = asyncio.Queue(maxsize=STREAM_PREFETCH_CHUNKS)
+    queue = asyncio.Queue(maxsize=max(1, stream_profile()[1]))
     task = asyncio.ensure_future(
         _prefetch_producer(ait, first, length, queue))
     return queue, task
@@ -4531,7 +4924,7 @@ _HTML_CSP = ("default-src 'none'; style-src 'unsafe-inline'; "
              "form-action 'self'")
 
 _SIGNED_ROUTES = frozenset({"d", "s", "w", "p", "z", "zs"})
-_PUBLIC_ROUTES = frozenset({"/", "/health", "/robots.txt",
+_PUBLIC_ROUTES = frozenset({"/", "/health", "/status", "/robots.txt",
                             "/sitemap.xml", "/miniapp"})
 
 def _redacted_path(path):
@@ -4820,6 +5213,10 @@ class Handler(BaseHTTPRequestHandler):
                             extra={"Cache-Control":
                                    "public, max-age=3600"})
             return
+        if parsed.path == "/status":
+            ok, detail = health_status()
+            _send_json(self, 200 if ok else 503, detail)
+            return
         if parsed.path == "/health":
             # Accurate: Telegram connected AND loop heartbeat fresh
             # AND not shutting down — not merely "HTTP is up".
@@ -4947,74 +5344,46 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error(404, "Not found")
 
+    def _send_busy(self, retry_after=10):
+        body = b"Server busy, try again shortly"
+        self.send_response(503)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", str(int(retry_after)))
+        self._connection_headers()
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+
     def stream_file(self, meta, inline=False, inner=None):
-        # Resource guards before a new download: shutting down, RSS
-        # ceiling (buffer estimate), and critically-full disk (try
-        # stale-temp cleanup first). Streaming itself is zero-storage,
-        # so only a hard disk floor refuses it.
+        # No queue, no load rejection: every download starts now.
+        # Only a shutting-down process refuses (restart in flight);
+        # overload is handled by warning + tiny adaptive buffers,
+        # and streaming is zero-storage so disk state never blocks.
         if _shutting_down:
             self.send_error(503, "Server restarting, try again shortly")
             return
-        buffer_estimate = (STREAM_PREFETCH_CHUNKS + 1) \
-            * STREAM_CHUNK_BYTES
-        if not memory_ok(buffer_estimate):
-            print(f"Download refused: RSS {rss_bytes()} at ceiling",
-                  file=sys.stderr, flush=True)
-            self.send_error(503, "Server busy, try again shortly")
-            return
-        free = disk_free_bytes()
-        if free is not None and free < 1024 * 1024:
-            cleanup_stale_temps()
-            free = disk_free_bytes()
-            if free is not None and free < 1024 * 1024:
-                print(f"Download refused: disk full (free={free})",
-                      file=sys.stderr, flush=True)
-                self.send_error(503, "Server storage full, "
-                                "try again shortly")
-                return
         ip = _client_ip(self)
-        # Refcounted per-IP semaphore: entries are removed when the
-        # last user finishes, so distinct IPs can't grow the map
-        # without bound. Per-IP slot first, so one IP can't queue
-        # unlimited waiters on the global semaphore.
-        with _dl_ip_lock:
-            entry = _dl_per_ip.setdefault(
-                ip, [threading.BoundedSemaphore(DL_MAX_PER_IP), 0])
-            entry[1] += 1
-            sem = entry[0]
-        acquired_ip = acquired_global = False
+        user = meta.get("chat_id")
         global _inflight_http
         with _inflight_http_lock:
             _inflight_http += 1
+        overloaded = _dl_gate.admit(ip, user)
+        self._dl_overloaded = overloaded
         try:
-            if not sem.acquire(timeout=30):
-                self.send_error(503, "Too many parallel downloads")
-                return
-            acquired_ip = True
-            if not _dl_global.acquire(timeout=30):
-                self.send_error(503, "Server busy, try again shortly")
-                return
-            acquired_global = True
             if inner is not None:
                 self._stream_zip_inner(meta, inner, inline)
             else:
                 self._stream_file(meta, inline)
         finally:
-            # Streaming raised the socket timeout; restore the idle
-            # keepalive timeout so a reused connection's next
-            # request (and its thread) is not held for minutes.
             try:
                 self.connection.settimeout(self.timeout)
             except Exception:
                 pass
-            if acquired_global:
-                _dl_global.release()
-            if acquired_ip:
-                sem.release()
-            with _dl_ip_lock:
-                entry[1] -= 1
-                if entry[1] <= 0 and _dl_per_ip.get(ip) is entry:
-                    _dl_per_ip.pop(ip, None)
+            _dl_gate.release(ip, user, overloaded)
             with _inflight_http_lock:
                 _inflight_http = max(0, _inflight_http - 1)
 
@@ -5073,6 +5442,10 @@ class Handler(BaseHTTPRequestHandler):
             f'filename="{ascii_name}"; '
             f"filename*=UTF-8''{urllib.parse.quote(name, safe='')}")
         self.send_header("Accept-Ranges", "bytes")
+        if getattr(self, "_dl_overloaded", False):
+            self.send_header("X-Anonn-Overloaded", "1")
+            self.send_header("X-Anonn-Warning",
+                             OVERLOAD_WARNING_HEADER)
         if etag:
             self.send_header("ETag", etag)
         if parsed:
@@ -5089,7 +5462,7 @@ class Handler(BaseHTTPRequestHandler):
         the connection: Content-Length was already promised, so
         keepalive reuse would corrupt the next response. Returns
         True only if the full length was written."""
-        if STREAM_PREFETCH_CHUNKS <= 0 or _loop is None:
+        if stream_profile()[1] <= 0 or _loop is None:
             return self._write_chunks_serial(ait, first, length, meta)
         try:
             queue, task = asyncio.run_coroutine_threadsafe(
@@ -5201,7 +5574,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             first = asyncio.run_coroutine_threadsafe(
                 ait.__anext__(), _loop).result(
-                    timeout=STREAM_READ_TIMEOUT)
+                    timeout=DL_FIRST_BYTE_TIMEOUT + 5)
         except StopAsyncIteration:
             first = b""
         except ZipPreviewError as e:
@@ -5247,11 +5620,16 @@ class Handler(BaseHTTPRequestHandler):
             # scales the MTProto chunk for small Range probes.
             ait, first, _lane = asyncio.run_coroutine_threadsafe(
                 open_download_pooled(meta, offset=start, length=length),
-                _loop).result(timeout=STREAM_READ_TIMEOUT)
+                _loop).result(timeout=DL_FIRST_BYTE_TIMEOUT + 5)
         except Exception as e:
             print(f"Stream error: {e!r}", file=sys.stderr)
             record_failure("stream")
-            self.send_error(502, "Could not fetch file from Telegram")
+            if isinstance(e, (TimeoutError, asyncio.TimeoutError)) \
+                    or "Timeout" in type(e).__name__:
+                self._send_busy(retry_after=15)
+            else:
+                self.send_error(502,
+                                "Could not fetch file from Telegram")
             return
         mime = safe_inline_mime(meta.get("mime")) if inline else \
             safe_mime(meta.get("mime"))
@@ -5313,6 +5691,7 @@ def record_use(event, name, size, meta=None):
             "chat_id": (meta or {}).get("chat_id"),
             "message_id": (meta or {}).get("message_id"),
             "mime": (meta or {}).get("mime"),
+            "exp": (meta or {}).get("exp"),
         })
         save_store(STORE)
     sync_log_async()
@@ -6170,7 +6549,7 @@ def start_view(user_id):
                 "⬇️ Download + stream link\n"
                 "▶️ Videos get a watch page\n"
                 f"{SEP}\n"
-                "🚫 No force-subscribe · no expiry\n"
+                "🚫 No force-subscribe · ⏳ 24-hour links\n"
                 "📦 ZIP? Preview inside, link single files")
     return text, strip_back(buttons)  # root: never a Back
 
@@ -6180,7 +6559,7 @@ HELP_TOPICS = {
                 "2️⃣ Get a direct download link instantly\n"
                 "▶️ Videos/audio also get a Watch page\n"
                 "🚫 No force-subscribe · no commands to learn\n"
-                "⚡ Links don't expire unless you set expiry"),
+                "⏳ Links expire after 24 hours"),
     "batch": ("📦 Batch many files",
               "📂 Send files quickly together (auto-batch)\n"
               "   — or /batch, then tap Finish ✅\n"
@@ -6194,7 +6573,7 @@ HELP_TOPICS = {
     "expiry": ("⏳ Expiring link",
                "1️⃣ On a link message: ➕ More options\n"
                "2️⃣ Tap ⏳ Expiry\n"
-               "3️⃣ Pick 24 hours, 7 days or forever"),
+               "3️⃣ Pick 1 hour, 24 hours or 7 days"),
     "mylinks": ("🔗 My links & revoke",
                 "🔗 /mylinks — your latest links + counts\n"
                 "🚫 Revoke kills a link (asks first)\n"
@@ -6371,7 +6750,8 @@ def mylinks_view(user_id):
     buttons = []
     for i, e in enumerate(mine, 1):
         meta = {"chat_id": e["chat_id"], "message_id": e["message_id"],
-                "name": e["file"], "size": e["size"], "mime": e.get("mime")}
+                "name": e["file"], "size": e["size"], "mime": e.get("mime"),
+                "exp": e.get("exp")}
         d, s = hit_counts(meta)
         revoked = is_revoked(meta)
         lines.append(
@@ -6880,7 +7260,7 @@ def batch_summary(items):
         buttons.append([Button.url(
             _short(f"⬇️ {meta.get('name')}", 40), direct_link(meta))])
     lines.append(f"📦 Total: {human_size(total)}")
-    lines.append("🔸 No expiry — streams straight from Telegram.")
+    lines.append("🔸 Links expire in 24 hours — streams straight from Telegram.")
     if PUBLIC_BASE_URL and items:
         buttons.append([
             Button.url("🎬 Playlist page", playlist_link(items)),
@@ -6974,18 +7354,22 @@ async def _flush_batch(key):
     if batch.get("timer"):
         batch["timer"].cancel()
     text, buttons = batch_summary(batch["items"])
+    exp = max((m.get("exp") or 0 for m in batch["items"]), default=0)
     msg = batch.get("screen_msg")
     if msg is not None and hasattr(msg, "edit"):
         try:
             await msg.edit(text, buttons=buttons)
+            schedule_link_expiry_edit(key[0], getattr(msg, "id", None), exp)
             return text
         except Exception:
             pass
     event = batch.get("event")
+    sent = None
     if event is not None:
-        await event.reply(text, buttons=buttons)
+        sent = await event.reply(text, buttons=buttons)
     elif _client is not None:
-        await _client.send_message(key[0], text, buttons=buttons)
+        sent = await _client.send_message(key[0], text, buttons=buttons)
+    schedule_link_expiry_edit(key[0], getattr(sent, "id", None), exp)
     return text
 
 def _schedule_batch_flush(key, delay):
@@ -7724,9 +8108,9 @@ def inline_results(builder, sender_id, query=""):
         "⚡ Anonn File Link — file to direct link & stream",
         text=("🔗 **Anonn File Link ⚡**\nSend any file (≤2 GB), get a "
               "direct download + stream link. No force-subscribe, "
-              "no expiry — watch page, playlist/.m3u, revoke & counts.\n"
+              "24-hour links — watch page, playlist/.m3u, revoke & counts.\n"
               + bot_link("src_inline")),
-        description="File → download + stream link · no expiry · watch page",
+        description="File → download + stream link · 24-hour links · watch page",
         buttons=[Button.url("⚡ Open Bot — send a file",
                             bot_link("src_inline"))],
     )]
@@ -7735,7 +8119,8 @@ def inline_results(builder, sender_id, query=""):
         if q and q not in (e.get("file") or "").lower():
             continue
         meta = {"chat_id": e["chat_id"], "message_id": e["message_id"],
-                "name": e["file"], "size": e["size"], "mime": e.get("mime")}
+                "name": e["file"], "size": e["size"], "mime": e.get("mime"),
+                "exp": e.get("exp")}
         if is_revoked(meta):
             continue
         link = direct_link(meta)
@@ -7766,7 +8151,7 @@ def _meta_owned(chat_id, message_id, user_id):
         if str(e.get("user_id")) == str(user_id):
             return {"chat_id": e["chat_id"], "message_id": e["message_id"],
                     "name": e["file"], "size": e["size"],
-                    "mime": e.get("mime")}
+                    "mime": e.get("mime"), "exp": e.get("exp")}
     return None
 
 def _carry_variant(meta, chat_id, message_id):
@@ -7783,11 +8168,12 @@ def _carry_variant(meta, chat_id, message_id):
 
 async def _send_private(event, text, buttons=None):
     if _client is not None:
-        await _client.send_message(event.sender_id, text, buttons=buttons)
-    elif hasattr(event, "respond"):
-        await event.respond(text, buttons=buttons)
-    else:
-        await event.edit(text, buttons=buttons)
+        return await _client.send_message(event.sender_id, text,
+                                          buttons=buttons)
+    if hasattr(event, "respond"):
+        return await event.respond(text, buttons=buttons)
+    await event.edit(text, buttons=buttons)
+    return None
 
 async def _edit_or_send(event, text, buttons=None):
     if hasattr(event, "edit"):
@@ -8088,24 +8474,24 @@ async def on_callback(event):
                             f"opt:expval:{chat_id}:{message_id}:86400".encode()),
                         Button.inline("7 days",
                             f"opt:expval:{chat_id}:{message_id}:604800".encode()),
-                        Button.inline("♾ Forever",
-                            f"opt:expval:{chat_id}:{message_id}:0".encode()),
+                        Button.inline("1 hour",
+                            f"opt:expval:{chat_id}:{message_id}:3600".encode()),
                     ]], event.sender_id))
                 return
             if kind == "expval":
                 seconds = int(parts[4])
-                if seconds not in (0, 86400, 604800):
+                if seconds not in (3600, 86400, 604800):
                     await event.answer("⚠️ Invalid expiry.", alert=True)
                     return
                 variant = make_expiry_meta(meta, seconds)
-                label = ("♾ never expires" if not seconds else
-                         f"⏳ expires {human_eta(seconds)}")
+                label = f"⏳ expires {human_eta(seconds)}"
                 await event.answer()
-                await _send_private(
+                sent = await _send_private(
                     event,
                     f"⚡ **Link ready!**\n📂 **File:** {md_escape(meta['name'])}\n"
                     f"📥 **Download:** {direct_link(variant)}\n{label}",
                     buttons=file_reply_buttons(variant))
+                schedule_meta_expiry_edit(event.sender_id, sent, variant)
                 return
             await event.answer()
             return
@@ -8715,10 +9101,10 @@ async def on_channel_message(event):
         return
     if not channel_enabled(event.chat_id) or not PUBLIC_BASE_URL:
         return
-    file = getattr(message, "file", None)
-    if not getattr(message, "media", None) or not file:
+    if not getattr(message, "media", None):
         return
-    if (file.mime_type or "") == "application/x-tgsticker":
+    _probe = extract_file_meta(message, event.chat_id)
+    if not _probe or (_probe.get("mime") or "") == "application/x-tgsticker":
         return
     key = (event.chat_id, message.id)
     if key in _channel_done:
@@ -8727,9 +9113,7 @@ async def on_channel_message(event):
     if len(_channel_done) > 2000:
         for _old in list(_channel_done)[:500]:
             _channel_done.discard(_old)
-    meta = {"chat_id": event.chat_id, "message_id": message.id,
-            "name": file.name or f"file_{message.id}",
-            "size": file.size or 0, "mime": file.mime_type}
+    meta = with_default_expiry(_probe)
     cache_message_from_event(meta, message)
     buttons = merge_channel_buttons(getattr(message, "buttons", None),
                                     meta)
@@ -8737,6 +9121,8 @@ async def on_channel_message(event):
         return
     try:
         await message.edit(buttons=buttons)
+        schedule_meta_expiry_edit(event.chat_id, message, meta,
+                                  kind="channel")
     except Exception as e:
         print(f"Channel button edit failed: {e!r}", file=sys.stderr)
         record_failure("channel_edit")
@@ -8760,7 +9146,7 @@ async def _guest_handler(parsed):
         text = (f"⚡ <b>Anonn File Link</b>\n📂 {html.escape(str(label))}"
                 + (f" ({human_size(f['size'])})" if f.get("size") else "")
                 + "\nForward it to me and I'll turn it into a direct "
-                  "download + stream link — no expiry, up to 2 GB.")
+                  "download + stream link — 24-hour links, up to 2 GB.")
     else:
         text = ("⚡ <b>Anonn File Link</b>\nReply to a file mentioning "
                 f"@{BOT_USERNAME}, or forward any file to me for a "
@@ -8881,16 +9267,15 @@ async def process_file(event, message):
                 await event.reply(text, buttons=buttons)
                 return
             rate_record(event.sender_id, now)
-        file = message.file
-        name = (file.name if file else None) or f"file_{message.id}"
-        size = file.size if file else 0
-        meta = {
-            "chat_id": event.chat_id,
-            "message_id": message.id,
-            "name": name,
-            "size": size,
-            "mime": file.mime_type if file else None,
-        }
+        meta = extract_file_meta(message, event.chat_id)
+        if meta is None:
+            text, buttons = error_view(
+                "⚠️ That media has no downloadable file. "
+                "Send it as a file/document and try again.")
+            await event.reply(text, buttons=buttons)
+            return
+        meta = with_default_expiry(meta)
+        name, size = meta["name"], meta["size"]
         display, uname = await asyncio.to_thread(
             record_use, event, name, size, meta)
         cache_message_from_event(meta, message)
@@ -8920,18 +9305,20 @@ async def process_file(event, message):
                     event, meta, name, size):
                 pass  # requester-only reply sent; no group spam
             else:
-                await event.reply(
+                sent = await event.reply(
                 f"⚡ **Your Link Generated!**\n"
                 f"{SEP}\n"
                 f"📂 **File:** {safe_name}\n"
                 f"📦 **Size:** {human_size(size)}\n"
                 f"📥 **Download:** {link}"
                 f"{archive_hint_text(meta)}\n"
+                f"{overload_warning_text() + chr(10) if overload_warning_text() else ''}"
                 f"{SEP}\n"
-                f"🔸 No expiry — streams straight from Telegram\n"
+                f"🔸 Link expires in 24 hours — streams straight from Telegram\n"
                 f"🔗 /mylinks · 🗂 /batch for many files",
                 buttons=file_reply_buttons(meta),
             )
+                schedule_meta_expiry_edit(event.chat_id, sent, meta)
             if private:  # candidate: more files within window -> batch
                 _batches[key] = {"items": [meta], "explicit": False,
                                  "event": event, "started": now,
@@ -9030,13 +9417,14 @@ async def on_message(event):
                     "⚠️ That file is no longer in your links.")
                 await event.reply(text_e, buttons=buttons_e)
                 return
-            variant = make_password_meta(meta, text)
-            await event.reply(
+            variant = with_default_expiry(make_password_meta(meta, text))
+            sent = await event.reply(
                 f"🔐 **Password link ready!**\n"
                 f"📂 **File:** {md_escape(meta['name'])}\n"
                 f"📥 **Download:** {direct_link(variant)}\n"
                 "Opening it asks for the password first.",
                 buttons=file_reply_buttons(variant))
+            schedule_meta_expiry_edit(event.chat_id, sent, variant)
             return
     # Inner-ZIP preview search reply (private only).
     pending_zip = _zip_search_awaiting.get(event.sender_id)
