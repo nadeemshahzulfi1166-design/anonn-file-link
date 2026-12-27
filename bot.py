@@ -215,6 +215,12 @@ ADMIN_IDS = _parse_id_env(
 ) | OWNER_IDS
 MANAGER_URL = os.environ.get("MANAGER_URL", "").rstrip("/")
 ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "")
+# Worker-pool download base (Oracle main): when set, /d/ links point
+# at the worker, which parallel-fetches from this origin and serves
+# direct worker->user. Empty = origin serves downloads (old behavior).
+WORKER_DOWNLOAD_URL = os.environ.get(
+    "WORKER_DOWNLOAD_URL", "").rstrip("/")
+DL_PARALLEL_SEGMENTS = _env_int("DL_PARALLEL_SEGMENTS", 8, 1, 32)
 
 # ------------------------------------------------- Anonn bot catalog
 # Single source of truth for cross-promo, fields aligned with the
@@ -2626,14 +2632,20 @@ def direct_link(meta):
     payload = base64.urlsafe_b64encode(
         json.dumps(meta, separators=(",", ":")).encode()
     ).decode().rstrip("=")
-    return f"{PUBLIC_BASE_URL}/d/{sign(payload)}/{payload}"
+    base = WORKER_DOWNLOAD_URL or PUBLIC_BASE_URL
+    return f"{base}/d/{sign(payload)}/{payload}"
 
 
 def stream_link(meta):
-    return direct_link(meta).replace("/d/", "/s/", 1)
+    # Streaming stays on the origin (Range/seek); only /d/ offloads.
+    return direct_link(meta).replace(
+        (WORKER_DOWNLOAD_URL or PUBLIC_BASE_URL) + "/d/",
+        PUBLIC_BASE_URL + "/s/", 1)
 
 def watch_link(meta):
-    return direct_link(meta).replace("/d/", "/w/", 1)
+    return direct_link(meta).replace(
+        (WORKER_DOWNLOAD_URL or PUBLIC_BASE_URL) + "/d/",
+        PUBLIC_BASE_URL + "/w/", 1)
 
 # ------------------------------------------------------- Batch playlist
 # Signed /p/<sig>/<payload>: payload is a compact JSON list of
@@ -4246,6 +4258,67 @@ async def open_download_pooled(meta, offset=0, length=None):
                       f"{last_error!r}", file=sys.stderr)
     raise last_error or RuntimeError("no download lane available")
 
+def _parallel_width():
+    """Concurrent MTProto segments by load: wide when quiet (speed),
+    1 when slammed (1000-user survival, no queue)."""
+    active = _dl_gate.active if "_dl_gate" in globals() else 0
+    if active <= 8:
+        return DL_PARALLEL_SEGMENTS
+    if active <= 32:
+        return min(4, DL_PARALLEL_SEGMENTS)
+    if active <= 109:
+        return min(2, DL_PARALLEL_SEGMENTS)
+    return 1
+
+
+async def _fetch_segment(meta, message, offset, length):
+    ait = await open_download(meta, offset=offset, length=length,
+                              message=message)
+    out = bytearray()
+    try:
+        async for chunk in ait:
+            out += chunk[:length - len(out)]
+            if len(out) >= length:
+                break
+    finally:
+        try:
+            await ait.aclose()
+        except Exception:
+            pass
+    if len(out) < length:
+        raise IOError("short segment from Telegram")
+    return bytes(out)
+
+
+async def parallel_chunks(meta, start, length):
+    """Yield [start, start+length) fetching 2 MiB segments in
+    parallel (pipelined getFile beats the ~0.4 MB/s single-stream
+    latency cap), delivered strictly in order. Bounded memory:
+    width x 2 MiB. Raises before first byte on resolve failure so
+    the caller can fall back to the pooled serial path."""
+    width = _parallel_width()
+    seg = 2 * 1024 * 1024
+    message, _c = await asyncio.wait_for(
+        resolve_message(meta), timeout=DL_FIRST_BYTE_TIMEOUT)
+    offsets = list(range(start, start + length, seg))
+    tasks = {}
+    idx = 0
+    try:
+        while idx < len(offsets):
+            while len(tasks) < width and idx + len(tasks) < len(offsets):
+                j = idx + len(tasks)
+                off = offsets[j]
+                tasks[j] = asyncio.ensure_future(_fetch_segment(
+                    meta, message, off,
+                    min(seg, start + length - off)))
+            data = await tasks.pop(idx)
+            idx += 1
+            yield data
+    finally:
+        for t in tasks.values():
+            t.cancel()
+
+
 async def read_range(meta, offset, length):
     """Read exactly [offset, offset+length) of a Telegram file via
     MTProto Range reads on the main client (small metadata reads:
@@ -5624,9 +5697,26 @@ class Handler(BaseHTTPRequestHandler):
             # Round-robin pool lane (main only when pool is off),
             # with fallback to main before the first byte. Length
             # scales the MTProto chunk for small Range probes.
-            ait, first, _lane = asyncio.run_coroutine_threadsafe(
-                open_download_pooled(meta, offset=start, length=length),
-                _loop).result(timeout=DL_FIRST_BYTE_TIMEOUT + 5)
+            if length >= 4 * 1024 * 1024 and _parallel_width() > 1:
+                # Parallel segments first; any pre-first-byte failure
+                # falls through to the pooled serial path below.
+                try:
+                    ait = parallel_chunks(meta, start, length)
+                    first = asyncio.run_coroutine_threadsafe(
+                        ait.__anext__(), _loop).result(
+                            timeout=DL_FIRST_BYTE_TIMEOUT + 5)
+                except Exception as par_e:
+                    print(f"Parallel download fallback: {par_e!r}",
+                          file=sys.stderr)
+                    ait, first, _lane = asyncio.run_coroutine_threadsafe(
+                        open_download_pooled(meta, offset=start,
+                                             length=length),
+                        _loop).result(timeout=DL_FIRST_BYTE_TIMEOUT + 5)
+            else:
+                ait, first, _lane = asyncio.run_coroutine_threadsafe(
+                    open_download_pooled(meta, offset=start,
+                                         length=length),
+                    _loop).result(timeout=DL_FIRST_BYTE_TIMEOUT + 5)
         except Exception as e:
             print(f"Stream error: {e!r}", file=sys.stderr)
             record_failure("stream")
